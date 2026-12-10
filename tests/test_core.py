@@ -200,3 +200,92 @@ class TestOrderPayload(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class TestPortfolio(unittest.TestCase):
+    """Портфель: разбор /portfolio и /limits."""
+
+    def _client(self, rows, limits=None):
+        client = bcs.BcsClient("x")
+        client.raw_portfolio = lambda: rows          # type: ignore[assignment]
+        client.cash_limits = lambda: (limits or (0.0, 0.0))   # type: ignore[assignment]
+        return client
+
+    def test_position_parsed(self):
+        rows = [{
+            "type": "depoLimit", "ticker": "SBER", "displayName": "Сбербанк",
+            "quantity": 50, "ratioQuantity": 10, "balancePrice": 300.0,
+            "currentPrice": 310.0, "balanceValueRub": 15000.0, "currentValueRub": 15500.0,
+            "unrealizedPL": 500.0, "unrealizedPercentPL": 3.33, "board": "TQBR",
+        }]
+        position = self._client(rows).portfolio().positions[0]
+        self.assertEqual(position.ticker, "SBER")
+        self.assertEqual(position.quantity, 50)
+        self.assertEqual(position.lot_size, 10)
+        self.assertAlmostEqual(position.lots, 5.0)
+        self.assertAlmostEqual(position.average_price, 300.0)
+        self.assertAlmostEqual(position.pnl_rub, 500.0)
+
+    def test_portfolio_totals_and_free_cash_from_limits(self):
+        rows = [
+            {"type": "moneyLimit", "account": "A1", "quantity": 100000.0, "currentValueRub": 100000.0},
+            {"type": "depoLimit", "account": "A1", "ticker": "GAZP", "quantity": 100,
+             "ratioQuantity": 10, "currentPrice": 130.0, "currentValueRub": 13000.0,
+             "balancePrice": 128.0, "balanceValueRub": 12800.0},
+        ]
+        portfolio = self._client(rows, limits=(90000.0, 10000.0)).portfolio()
+        self.assertAlmostEqual(portfolio.positions_value, 13000.0)
+        self.assertAlmostEqual(portfolio.total_value, 113000.0)
+        self.assertAlmostEqual(portfolio.cash_free, 90000.0)      # уточнено по /limits
+        self.assertAlmostEqual(portfolio.cash_blocked, 10000.0)
+        self.assertAlmostEqual(portfolio.pnl_rub, 200.0)
+        self.assertEqual(portfolio.accounts, ["A1"])
+
+    def test_position_without_fields_does_not_crash(self):
+        rows = [{"type": "depoLimit", "ticker": "vtbr", "quantity": 10}]
+        position = self._client(rows).portfolio().positions[0]
+        self.assertEqual(position.ticker, "VTBR")
+        self.assertAlmostEqual(position.quantity, 10.0)
+
+
+class TestChartRange(unittest.TestCase):
+    """Шкала графика не должна растягиваться чужим стоп-лоссом."""
+
+    def setUp(self):
+        from birzhevoy_robot.widgets.candles import CandlesChart, PriceLevels
+        from birzhevoy_robot.bcs import Candle
+        from datetime import datetime
+        self.chart_mod = CandlesChart
+        self.PriceLevels = PriceLevels
+        self.candles = [
+            Candle(time=datetime(2026, 12, 10, 10, i), open=54.5, high=55.0, low=54.0,
+                   close=54.8, volume=100)
+            for i in range(5)
+        ]
+
+    def test_far_levels_ignored(self):
+        lo, hi = self.chart_mod._price_range(
+            self.candles, self.PriceLevels(entry=96.0, stop=95.3, take=98.2))
+        self.assertLess(hi, 60.0)     # уровни от другого инструмента не растягивают шкалу
+
+    def test_near_levels_included(self):
+        lo, hi = self.chart_mod._price_range(
+            self.candles, self.PriceLevels(entry=54.8, stop=53.9, take=56.0))
+        self.assertLess(lo, 53.9)
+        self.assertGreater(hi, 56.0)
+
+
+class TestAuthErrors(unittest.TestCase):
+    def test_mask_detected(self):
+        self.assertTrue(bcs.looks_like_token_mask("eyJ••••Dl3w"))
+        self.assertTrue(bcs.looks_like_token_mask("eyJhbGciOi…"))
+        self.assertFalse(bcs.looks_like_token_mask("eyJhbGciOiJIUzI1NiJ9." + "a" * 700 + ".sig"))
+
+    def test_describe_auth_error_shows_code(self):
+        class Resp:
+            status_code = 400
+            def json(self):
+                return {"error": "invalid_grant", "error_description": "Invalid refresh token"}
+        text = bcs.describe_auth_error(Resp(), "trade-api-write")
+        self.assertIn("invalid_grant", text)
+        self.assertIn("Invalid refresh token", text)

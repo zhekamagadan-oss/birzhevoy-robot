@@ -48,7 +48,21 @@ class OrderBookWidget(QTableWidget):
         super().mousePressEvent(event)
 
     def set_book(self, book: Optional[OrderBook]) -> None:
+        # не перерисовываем, если стакан не изменился (WS шлёт снимки несколько раз в секунду)
+        signature = None
+        if book is not None:
+            signature = (
+                book.ticker,
+                tuple((round(l.price, 6), round(l.quantity, 2)) for l in book.bids[:20]),
+                tuple((round(l.price, 6), round(l.quantity, 2)) for l in book.asks[:20]),
+            )
+        if signature is not None and signature == getattr(self, "_book_sig", None):
+            return
+        self._book_sig = signature
         self._book = book
+        if book is None:
+            self.setRowCount(0)
+            return
         self._rebuild()
 
     def resizeEvent(self, event):  # noqa: N802
