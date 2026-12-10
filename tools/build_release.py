@@ -16,8 +16,8 @@ from birzhevoy_robot import config, update
 
 # ⚠️ Репозиторий владельца (владелец/имя)
 REPO = "zhekamagadan-oss/birzhevoy-robot"
-APP_VERSION = "0.8.1-alpha"
-VERSION_CODE = config.APP_VERSION_CODE + 1  # следующий за текущим (8 -> 9)
+APP_VERSION = config.APP_VERSION        # версия берётся из config.py (единый источник)
+VERSION_CODE = config.APP_VERSION_CODE + 1  # следующий за текущим (10 -> 11)
 BRANCH = "main"
 KEY_PATH = Path("/home/user/birzhevoy_keys/update_signing_ed25519.pem")
 

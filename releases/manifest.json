@@ -1,9 +1,9 @@
 {
   "product": "birzhevoy-robot",
-  "version": "0.8.1-alpha",
+  "version": "0.8.2-alpha",
   "version_code": 11,
   "min_app_version_code": 1,
-  "created_at": "2026-12-10T10:23:58.806361+00:00",
+  "created_at": "2026-12-10T10:24:28.390737+00:00",
   "expires": null,
   "notes": "Автоматическая сборка релиза (подписано Ed25519).",
   "category": "UI",
@@ -34,8 +34,8 @@
     },
     {
       "path": ".pytest_cache/v/cache/lastfailed",
-      "size": 61,
-      "sha256": "c27aef0d6c8f3ec323bf8647db29ff446bc44f1a79be902f511953bc2623941b",
+      "size": 2,
+      "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
       "op": "replace"
     },
     {
@@ -250,8 +250,8 @@
     },
     {
       "path": "tools/build_release.py",
-      "size": 4094,
-      "sha256": "e37ce284d346b7120edd2e477dede7cb1c423188ecdd28e2d15b4606466a5b28",
+      "size": 4185,
+      "sha256": "3526a606eb83703e7eaef6af18fbff4fc9203a83b138479366ae68928158cce4",
       "op": "replace"
     },
     {
@@ -268,5 +268,5 @@
     }
   ],
   "package_url": "https://raw.githubusercontent.com/zhekamagadan-oss/birzhevoy-robot/main/releases/update.brupdate",
-  "signature": "bY4FSRGxv8nwOrSxRVc4nSLbaS2AGA1NU0Rk8mQVEvDcQrhKmb3GQbAKYTeyms0QLdIOHQGECjFrCQHz87HICw=="
+  "signature": "+uE26HMxdx/Ka0kD+s45p4lcGIQKvtve3/rxwuEmNA7Fn0ACiKWsXOb3dMCgsCl7J55iOuCzXBOnCzA1MYazBA=="
 }
