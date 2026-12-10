@@ -40,7 +40,15 @@ class TaskRunner:
 
     def run(self, name: str, func: Callable[[], Any], *,
             on_done: Callable[[Any], None] | None = None,
-            on_error: Callable[[str], None] | None = None) -> None:
+            on_error: Callable[[str], None] | None = None,
+            unique: bool = False) -> None:
+        """Запустить задачу в потоке.
+
+        unique=True — не запускать, если такая же задача ещё выполняется
+        (защита от наложения опросов при медленной сети).
+        """
+        if unique and name in self._handlers:
+            return
         self._handlers[name] = (on_done, on_error)
 
         def worker() -> None:

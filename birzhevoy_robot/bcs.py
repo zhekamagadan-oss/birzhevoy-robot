@@ -136,10 +136,60 @@ class OrderReport:
 
 
 @dataclass
+class Position:
+    """Строка портфеля (бумага на счёте)."""
+    ticker: str
+    name: str = ""
+    class_code: str = ""
+    quantity: float = 0.0            # штук
+    lot_size: int = 1
+    average_price: float = 0.0       # цена приобретения, ₽ за бумагу
+    current_price: float = 0.0       # текущая цена, ₽ за бумагу
+    value_rub: float = 0.0           # текущая стоимость
+    cost_rub: float = 0.0            # стоимость по цене приобретения
+    pnl_rub: float = 0.0
+    pnl_percent: float = 0.0
+
+    @property
+    def lots(self) -> float:
+        return self.quantity / self.lot_size if self.lot_size else self.quantity
+
+
+@dataclass
+class Portfolio:
+    """Портфель по данным /portfolio + /limits."""
+    cash_free: float = 0.0
+    cash_total: float = 0.0
+    cash_blocked: float = 0.0
+    accounts: list[str] = field(default_factory=list)
+    positions: list[Position] = field(default_factory=list)
+    fetched_at: Optional[datetime] = None
+
+    @property
+    def positions_value(self) -> float:
+        return sum(p.value_rub for p in self.positions)
+
+    @property
+    def total_value(self) -> float:
+        return self.cash_total + self.positions_value
+
+    @property
+    def pnl_rub(self) -> float:
+        return sum(p.pnl_rub for p in self.positions)
+
+    def position(self, ticker: str) -> Optional[Position]:
+        ticker = ticker.upper()
+        for row in self.positions:
+            if row.ticker.upper() == ticker:
+                return row
+        return None
+
+
+@dataclass
 class AccountSnapshot:
     cash_free: float = 0.0
     cash_total: float = 0.0
-    positions: dict[str, float] = field(default_factory=dict)   # ticker -> кол-во лотов
+    positions: dict[str, float] = field(default_factory=dict)   # ticker -> кол-во штук
     fetched_at: Optional[datetime] = None
 
 
@@ -235,7 +285,8 @@ class BcsClient:
         except requests.RequestException as exc:
             raise BcsError(_network_error_text(exc, "сервером авторизации БКС")) from exc
         if resp.status_code != 200:
-            raise BcsError(_describe_auth_error(resp), status=resp.status_code)
+            raise BcsError(describe_auth_error(resp, self._client_id), status=resp.status_code,
+                           payload=_safe_json(resp))
         try:
             data = resp.json()
         except ValueError as exc:
@@ -247,10 +298,15 @@ class BcsClient:
         self._access_expires_at = time.time() + float(data.get("expires_in") or 86400)
         return token
 
-    def check_connection(self) -> dict[str, Any]:
-        """Проверка токена: возвращает сведения о доступе (read/write) и счёте."""
+    def check_connection(self, probe_portfolio: bool = True) -> dict[str, Any]:
+        """Проверка токена: возвращает сведения о доступе (read/write) и счёте.
+
+        probe_portfolio=False — только авторизация (быстрая проверка в диалоге).
+        """
         self.access_token(force=True)
         info: dict[str, Any] = {"scope": self._client_id}
+        if not probe_portfolio:
+            return info
         try:
             portfolio = self.raw_portfolio()
             info["positions"] = sum(1 for p in portfolio if p.get("type") == "depoLimit")
@@ -366,19 +422,64 @@ class BcsClient:
                 return payload[key]
         return []
 
-    def account_snapshot(self) -> AccountSnapshot:
-        snap = AccountSnapshot(fetched_at=datetime.now(MSK))
-        for item in self.raw_portfolio():
+    def portfolio(self) -> Portfolio:
+        """Портфель: деньги, бумаги, средняя цена, текущая стоимость и P&L.
+
+        Источник — GET /portfolio (moneyLimit / depoLimit). Свободные деньги уточняются
+        по GET /limits (moneyLimits), если сервис ответил.
+        """
+        rows = self.raw_portfolio()
+        result = Portfolio(fetched_at=datetime.now(MSK))
+        accounts: set[str] = set()
+        for item in rows:
+            if not isinstance(item, dict):
+                continue
+            account = str(item.get("account") or "")
+            if account:
+                accounts.add(account)
             itype = str(item.get("type", ""))
-            if itype == "moneyLimit":
-                free = _f(item.get("quantity"))
-                snap.cash_free += free if free else _f(item.get("currentValueRub"))
-                snap.cash_total += _f(item.get("currentValueRub")) or free
-            elif itype in ("depoLimit", "futuresHolding"):
-                ticker = str(item.get("ticker") or item.get("baseAssetTicker") or "")
-                if ticker:
-                    snap.positions[ticker] = snap.positions.get(ticker, 0.0) + _f(item.get("quantity"))
-        return snap
+            if itype in ("moneyLimit", "moneyLimitAcquisition"):
+                value = _f(item.get("currentValueRub")) or _f(item.get("quantity"))
+                result.cash_total += value
+                if itype == "moneyLimit":
+                    result.cash_free += _f(item.get("quantity")) or value
+            elif itype in ("depoLimit", "depoLimitAcquisition", "futuresHolding"):
+                row = _parse_position(item)
+                if row and row.quantity:
+                    result.positions.append(row)
+        result.positions.sort(key=lambda p: p.value_rub, reverse=True)
+        result.accounts = sorted(accounts)
+        try:
+            limits_free, limits_blocked = self.cash_limits()
+        except BcsError:
+            limits_free, limits_blocked = 0.0, 0.0
+        if limits_free:
+            result.cash_free = limits_free
+        if limits_blocked:
+            result.cash_blocked = limits_blocked
+        return result
+
+    def cash_limits(self) -> tuple[float, float]:
+        """(свободные деньги, заблокировано) по сервису «Лимиты»."""
+        payload = self._request("GET", config.BCS_LIMITS_URL)
+        data = payload.get("data") if isinstance(payload, dict) else payload
+        if isinstance(data, dict):
+            for row in data.get("moneyLimits") or []:
+                if not isinstance(row, dict):
+                    continue
+                return _f(row.get("free")), _f(row.get("blocked"))
+        return 0.0, 0.0
+
+    def account_snapshot(self) -> AccountSnapshot:
+        portfolio = self.portfolio()
+        snapshot = AccountSnapshot(
+            cash_free=portfolio.cash_free,
+            cash_total=portfolio.cash_total,
+            fetched_at=portfolio.fetched_at,
+        )
+        for row in portfolio.positions:
+            snapshot.positions[row.ticker] = snapshot.positions.get(row.ticker, 0.0) + row.quantity
+        return snapshot
 
     def free_cash(self) -> float:
         try:
@@ -487,13 +588,61 @@ def _f(value: Any) -> float:
         return 0.0
 
 
+AUTH_ERROR_HINTS = {
+    "invalid_grant": ("БКС не принял refresh-токен. Причины по частоте: вставлена "
+                      "маска с сайта вместо токена (в ЛК токен показан как eyJ••••, "
+                      "копируйте кнопкой «Скопировать»), токен удалён или просрочен "
+                      "(90 дней), либо он выпущен с другими правами."),
+    "invalid_client": ("БКС не принял client_id (trade-api-write / trade-api-read) — "
+                       "это проблема ключа на стороне БКС, напишите в tradeapi@bcs.ru."),
+    "unauthorized_client": ("Клиенту запрещён этот тип запроса токена — напишите "
+                            "в tradeapi@bcs.ru и укажите тип выпущенного токена."),
+    "invalid_request": "Запрос авторизации собран неверно (БКС ждёт 3 поля формы ровно по одному разу).",
+    "unsupported_grant_type": "БКС не поддерживает grant_type=refresh_token для этого клиента.",
+}
+
+
+def describe_auth_error(resp: requests.Response, client_id: str = "") -> str:
+    """Понятный текст ошибки авторизации + точный код от БКС (error/error_description)."""
+    payload = _safe_json(resp)
+    code = ""
+    detail = ""
+    if isinstance(payload, dict):
+        code = str(payload.get("error") or payload.get("type") or payload.get("code") or "")
+        detail = str(payload.get("error_description") or payload.get("message") or "")
+    base = AUTH_ERROR_HINTS.get(code, "")
+    if not base:
+        if resp.status_code in (400, 401):
+            base = "Токен не принят БКС"
+        elif resp.status_code == 403:
+            base = "Нет доступа: у токена нет нужных прав"
+        else:
+            base = "Ошибка авторизации БКС"
+    parts = [base]
+    if client_id and code in ("invalid_grant", "unauthorized_client"):
+        parts.append(f"Запрашивались права {client_id}.")
+    if code:
+        parts.append(f"Ответ сервера: {code}" + (f" ({detail})" if detail else "")
+                     + f", HTTP {resp.status_code}.")
+    elif resp.status_code >= 400:
+        parts.append(f"HTTP {resp.status_code}.")
+    return " ".join(parts)
+
+
+# обратная совместимость
 def _describe_auth_error(resp: requests.Response) -> str:
-    if resp.status_code in (400, 401):
-        return ("Токен не принят БКС. Проверьте, что вставлен refresh-токен "
-                "(не access) и у него есть право «торговля и чтение».")
-    if resp.status_code == 403:
-        return "Нет доступа: у токена нет нужных прав (trade-api-write)."
-    return f"Ошибка авторизации БКС: HTTP {resp.status_code}"
+    return describe_auth_error(resp)
+
+
+def looks_like_token_mask(token: str) -> bool:
+    """Токен с сайта БКС показывается замаскированным (eyJ••••Dl3w) — это не токен."""
+    if not token:
+        return False
+    markers = ("•", "\u2022", "*", "…", "\u2026")
+    if any(marker in token for marker in markers):
+        return True
+    # настоящий refresh-токен — JWT: три сегмента через точку, длиной обычно 600+
+    return token.count(".") < 2 and len(token) < 400
 
 
 def _describe_http_error(resp: requests.Response) -> str:
@@ -515,6 +664,42 @@ def _describe_http_error(resp: requests.Response) -> str:
         500: "Внутренняя ошибка БКС",
     }.get(resp.status_code, "Ошибка API БКС")
     return f"{hint}: HTTP {resp.status_code}" + (f" — {detail}" if detail else "")
+
+
+def _parse_position(item: dict[str, Any]) -> Optional[Position]:
+    """Одна запись depoLimit -> Position. Поля БКС могут отсутствовать — считаем из того, что есть."""
+    ticker = str(item.get("ticker") or item.get("baseAssetTicker") or "").strip().upper()
+    if not ticker:
+        return None
+    quantity = abs(_f(item.get("quantity")))
+    lot_size = int(item.get("ratioQuantity") or item.get("lotSize") or 1) or 1
+    current_price = _f(item.get("currentPrice"))
+    average_price = _f(item.get("balancePrice") or item.get("averagePrice") or item.get("openPrice"))
+    value = _f(item.get("currentValueRub"))
+    cost = _f(item.get("balanceValueRub"))
+    if not value and current_price:
+        value = current_price * quantity
+    if not cost and average_price:
+        cost = average_price * quantity
+    pnl = _f(item.get("unrealizedPL"))
+    if not pnl and cost:
+        pnl = value - cost
+    pnl_pct = _f(item.get("unrealizedPercentPL"))
+    if not pnl_pct and cost:
+        pnl_pct = pnl / cost * 100
+    return Position(
+        ticker=ticker,
+        name=str(item.get("displayName") or item.get("shortName") or ""),
+        class_code=str(item.get("board") or item.get("classCode") or ""),
+        quantity=quantity,
+        lot_size=lot_size,
+        average_price=average_price,
+        current_price=current_price or (value / quantity if quantity else 0.0),
+        value_rub=value,
+        cost_rub=cost,
+        pnl_rub=pnl,
+        pnl_percent=pnl_pct,
+    )
 
 
 def _parse_candles(payload: Any) -> list[Candle]:

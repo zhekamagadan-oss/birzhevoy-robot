@@ -44,6 +44,11 @@ class FeedSnapshot:
     connected: bool = False
     status: str = "не подключено"
     last_message_at: Optional[datetime] = None
+    # версии данных: UI перерисовывает виджет только когда версия изменилась
+    quote_version: int = 0
+    book_version: int = 0
+    trades_version: int = 0
+    messages: int = 0
 
 
 class MarketFeed:
@@ -65,6 +70,11 @@ class MarketFeed:
         self._status = "не подключено"
         self._last_message: Optional[datetime] = None
         self._generation = 0
+        self._v_quote = 0
+        self._v_book = 0
+        self._v_trades = 0
+        self._messages = 0
+        self._last_trades_v = 0
 
     # --- управление ----------------------------------------------------------
     def start(self, ticker: str, class_code: str) -> None:
@@ -76,6 +86,9 @@ class MarketFeed:
             self._quote = None
             self._book = None
             self._trades.clear()
+            self._v_quote += 1
+            self._v_book += 1
+            self._v_trades += 1
             self._status = "подключение…"
             self._connected = False
         self._close_ws()
@@ -119,14 +132,26 @@ class MarketFeed:
     # --- снимок для UI -------------------------------------------------------
     def snapshot(self) -> FeedSnapshot:
         with self._lock:
+            # лента отдаётся только при изменении — UI не перерисовывает её зря
+            trades_changed = self._v_trades != self._last_trades_v
+            self._last_trades_v = self._v_trades
             return FeedSnapshot(
                 quote=self._quote,
                 book=self._book,
-                trades=list(self._trades),
+                trades=list(self._trades) if trades_changed else [],
                 connected=self._connected,
                 status=self._status,
                 last_message_at=self._last_message,
+                quote_version=self._v_quote,
+                book_version=self._v_book,
+                trades_version=self._v_trades,
+                messages=self._messages,
             )
+
+    def snapshot_trades(self) -> list[TapeTrade]:
+        """Полный список сделок (для принудительной перерисовки)."""
+        with self._lock:
+            return list(self._trades)
 
     def _set_status(self, text: str) -> None:
         with self._lock:
@@ -181,11 +206,15 @@ class MarketFeed:
                     self._connected = True
                     self._status = "REST-опрос"
                     self._last_message = datetime.now()
+                    self._v_quote += 1
+                    self._v_book += 1
+                    self._v_trades += 1
+                    self._messages += 1
             except Exception as exc:
                 with self._lock:
                     self._connected = False
                     self._status = f"ошибка данных: {exc}"
-            self._stop.wait(1.5)
+            self._stop.wait(0.5)
 
     # --- обработчики WS ------------------------------------------------------
     def _on_open(self, ws, generation: int) -> None:
@@ -224,16 +253,20 @@ class MarketFeed:
             if generation != self._generation:
                 return
             self._last_message = datetime.now()
+            self._messages += 1
             if response_type == "Quotes":
                 quote = parse_quotes(data).get(self._ticker.upper())
                 if quote:
                     self._quote = quote
+                    self._v_quote += 1
             elif response_type == "OrderBook":
                 self._book = parse_order_book(data, self._ticker, self._class_code)
+                self._v_book += 1
             elif response_type == "LastTrades":
                 trade = self._parse_trade(data)
                 if trade:
                     self._trades.appendleft(trade)
+                    self._v_trades += 1
 
     @staticmethod
     def _parse_trade(data: dict) -> Optional[TapeTrade]:

@@ -48,7 +48,7 @@ class CandlesChart(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(380, 230)
+        self.setMinimumSize(340, 230)
         self.setMouseTracking(True)
         self._candles: list[Candle] = []
         self._timeframe = "M5"
@@ -76,6 +76,24 @@ class CandlesChart(QWidget):
     def candles(self) -> list[Candle]:
         return self._candles
 
+    def update_last_price(self, price: float) -> None:
+        """Тянуть последнюю свечу за ценой из потока: high/low/close меняются вживую."""
+        if not self._candles or not price or price <= 0:
+            return
+        last = self._candles[-1]
+        changed = False
+        if price > last.high:
+            last.high = price
+            changed = True
+        if price < last.low:
+            last.low = price
+            changed = True
+        if last.close != price:
+            last.close = price
+            changed = True
+        if changed:
+            self.update()
+
     # --- геометрия -----------------------------------------------------------
     def _plot_rects(self) -> tuple[QRectF, QRectF, QRectF, int]:
         w, h = self.width(), self.height()
@@ -101,16 +119,30 @@ class CandlesChart(QWidget):
 
     @staticmethod
     def _price_range(candles: list[Candle], levels: PriceLevels) -> tuple[float, float]:
+        """Диапазон шкалы — по свечам.
+
+        Уровень (вход/SL/TP) учитывается только если он рядом с рынком: иначе один
+        «чужой» стоп-лосс от другого инструмента сплющивал свечи в линию
+        (шкала 52…100 при цене 54.8). Далёкие уровни рисуются стрелкой у края.
+        """
         highs = [c.high for c in candles if c.high > 0]
         lows = [c.low for c in candles if c.low > 0]
         if not highs or not lows:
             return 0.0, 1.0
         hi, lo = max(highs), min(lows)
+        span = (hi - lo) or (hi * 0.01) or 0.5
+        # насколько уровень может выйти за свечи: не меньше 3% цены, чтобы
+        # «нормальные» SL/TP (1–2%) всегда попадали в шкалу
+        margin = max(span, hi * 0.03)
         for value in (levels.entry, levels.stop, levels.take):
-            if value:
+            if value and lo - margin <= value <= hi + margin:
                 hi, lo = max(hi, value), min(lo, value)
-        pad = (hi - lo) * 0.06 or (hi * 0.01) or 0.5
+        pad = ((hi - lo) * 0.06) or (hi * 0.01) or 0.5
         return lo - pad, hi + pad
+
+    @staticmethod
+    def _level_in_range(value: float, lo: float, hi: float) -> bool:
+        return bool(value) and lo <= value <= hi
 
     # --- отрисовка -----------------------------------------------------------
     def paintEvent(self, event) -> None:  # noqa: N802 (Qt API)
@@ -180,7 +212,7 @@ class CandlesChart(QWidget):
         if profile_w > 0:
             self._paint_profile(painter, candles, profile_rect, lo, hi)
 
-        # --- уровни (стоп/тейк/вход) под свечами
+        # --- уровни (стоп/тейк/вход); далёкие — стрелкой у верхнего/нижнего края
         for value, color, caption in (
             (self._levels.take, TAKE_LINE, "TP"),
             (self._levels.stop, STOP_LINE, "SL"),
@@ -188,17 +220,24 @@ class CandlesChart(QWidget):
         ):
             if not value:
                 continue
-            y = y_of(value)
-            if y < price_rect.top() - 2 or y > price_rect.bottom() + 2:
-                continue
-            pen = QPen(color)
-            pen.setStyle(Qt.DashLine)
-            painter.setPen(pen)
-            painter.drawLine(QPointF(price_rect.left(), y), QPointF(price_rect.right(), y))
-            painter.setPen(color)
             text = f"{caption} {_fmt_price(value)}"
-            painter.drawText(QRectF(price_rect.left() + 4, y - 14, 160, 13),
-                             Qt.AlignLeft | Qt.AlignVCenter, text)
+            if lo <= value <= hi:
+                y = y_of(value)
+                pen = QPen(color)
+                pen.setStyle(Qt.DashLine)
+                painter.setPen(pen)
+                painter.drawLine(QPointF(price_rect.left(), y), QPointF(price_rect.right(), y))
+                painter.setPen(color)
+                painter.drawText(QRectF(price_rect.left() + 4, y - 14, 170, 13),
+                                 Qt.AlignLeft | Qt.AlignVCenter, text)
+                continue
+            # уровень вне шкалы: не растягиваем график, а показываем у края
+            above = value > hi
+            y = price_rect.top() + 7 if above else price_rect.bottom() - 7
+            arrow = "▲" if above else "▼"
+            painter.setPen(color)
+            painter.drawText(QRectF(price_rect.left() + 4, y - 7, 200, 14),
+                             Qt.AlignLeft | Qt.AlignVCenter, f"{arrow} {text}")
 
         # --- свечи
         for i, candle in enumerate(candles):
