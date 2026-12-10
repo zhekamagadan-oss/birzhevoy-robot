@@ -1,299 +1,296 @@
-"""WebSocket-поток рыночных данных BCS (котировки, стакан, лента обезличенных сделок).
-
-Протокол (https://trade-api.bcs.ru/websocket/market-data/):
-    wss://ws.broker.ru/trade-api-market-data-connector/api/v1/market-data/ws
-    Заголовок: Authorization: Bearer <access_token>
-
-    Подписка:    {"subscribeType":0, "dataType":D, "instruments":[{"ticker","classCode"}]}
-    Отписка:     {"subscribeType":1, "dataType":D, ...}
-    dataType:    0 — стакан (depth 1..20), 2 — обезличенные сделки, 3 — котировки
-
-Поток живёт в фоновом потоке и складывает последние данные в потокобезопасные
-буферы. UI читает их по таймеру через снимок (snapshot).
-"""
+"""Поток рыночных данных: WebSocket BCS, с REST-опросом как резервом."""
 
 from __future__ import annotations
 
 import json
 import threading
-import time
 from collections import deque
-from dataclasses import dataclass, field
-from datetime import datetime
-from typing import Optional
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
 
 from . import config
-from .bcs import BcsClient, OrderBook, Quote, TapeTrade, parse_dt, parse_order_book, parse_quotes
+from .bcs_api import BcsClient, OrderBook, TapeTrade, parse_book, parse_quote
+from .domain import Instrument
 
-try:  # websocket-client необязателен: без него приложение работает на REST-опросе
-    import websocket  # type: ignore
-except Exception:  # pragma: no cover
-    websocket = None  # type: ignore
-
-
-DATA_ORDER_BOOK = 0
-DATA_TRADES = 2
-DATA_QUOTES = 3
+try:
+    import websocket  # websocket-client
+except Exception:  # pragma: no cover - optional fallback
+    websocket = None
 
 
 @dataclass
 class FeedSnapshot:
-    quote: Optional[Quote] = None
-    book: Optional[OrderBook] = None
-    trades: list[TapeTrade] = field(default_factory=list)
+    quote: dict[str, Any] | None = None
+    book: OrderBook | None = None
+    trades: list[TapeTrade] | None = None
     connected: bool = False
-    status: str = "не подключено"
-    last_message_at: Optional[datetime] = None
-    # версии данных: UI перерисовывает виджет только когда версия изменилась
+    status: str = "Не подключено"
     quote_version: int = 0
     book_version: int = 0
     trades_version: int = 0
-    messages: int = 0
+    last_update: datetime | None = None
 
 
 class MarketFeed:
-    """Фоновый WS-поток по одному инструменту + авто-переподключение."""
+    """Один поток на выбранный инструмент. UI читает неизменяемый снимок."""
 
-    def __init__(self, client: BcsClient):
+    def __init__(self, client: BcsClient) -> None:
         self._client = client
-        self._ws_enabled = websocket is not None and not config.DISABLE_WS
-        self._lock = threading.Lock()
-        self._ticker = ""
-        self._class_code = config.DEFAULT_CLASS_CODE
-        self._thread: Optional[threading.Thread] = None
+        self._lock = threading.RLock()
         self._stop = threading.Event()
-        self._ws = None
-        self._quote: Optional[Quote] = None
-        self._book: Optional[OrderBook] = None
-        self._trades: deque[TapeTrade] = deque(maxlen=200)
+        self._thread: threading.Thread | None = None
+        self._ws: Any = None
+        self._instrument: Instrument | None = None
+        self._quote: dict[str, Any] | None = None
+        self._book: OrderBook | None = None
+        self._trades: deque[TapeTrade] = deque(maxlen=150)
         self._connected = False
-        self._status = "не подключено"
-        self._last_message: Optional[datetime] = None
-        self._generation = 0
-        self._v_quote = 0
-        self._v_book = 0
-        self._v_trades = 0
-        self._messages = 0
-        self._last_trades_v = 0
+        self._status = "Не подключено"
+        self._quote_version = self._book_version = self._trades_version = 0
+        self._last_update: datetime | None = None
 
-    # --- управление ----------------------------------------------------------
-    def start(self, ticker: str, class_code: str) -> None:
+    @property
+    def websocket_available(self) -> bool:
+        return websocket is not None and not config.DISABLE_WS
+
+    def start(self, instrument: Instrument) -> None:
+        self.stop()
         with self._lock:
-            self._generation += 1
-            generation = self._generation
-            self._ticker = ticker
-            self._class_code = class_code
+            self._instrument = instrument
             self._quote = None
             self._book = None
             self._trades.clear()
-            self._v_quote += 1
-            self._v_book += 1
-            self._v_trades += 1
-            self._status = "подключение…"
             self._connected = False
-        self._close_ws()
-        self._stop.set()
-        if self._thread and self._thread.is_alive():
-            self._thread.join(timeout=2.0)
+            self._status = "Подключение…"
+            self._quote_version += 1
+            self._book_version += 1
+            self._trades_version += 1
         self._stop = threading.Event()
         self._thread = threading.Thread(
-            target=self._run, args=(generation,), name="bcs-market-feed", daemon=True
+            target=self._run, name="bcs-market-feed", daemon=True
         )
         self._thread.start()
 
     def stop(self) -> None:
-        with self._lock:
-            self._generation += 1
-            self._status = "остановлено"
-            self._connected = False
         self._stop.set()
-        self._close_ws()
-        thread = self._thread
-        if thread and thread.is_alive():
-            thread.join(timeout=2.0)
-        self._thread = None
-
-    def is_running(self) -> bool:
-        return bool(self._thread and self._thread.is_alive())
-
-    @property
-    def websocket_available(self) -> bool:
-        return self._ws_enabled
-
-    def _close_ws(self) -> None:
         ws = self._ws
         self._ws = None
-        if ws is not None:
+        if ws:
             try:
                 ws.close()
             except Exception:
                 pass
+        thread = self._thread
+        if thread and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+        self._thread = None
+        with self._lock:
+            self._connected = False
+            if self._status != "Не подключено":
+                self._status = "Остановлено"
 
-    # --- снимок для UI -------------------------------------------------------
     def snapshot(self) -> FeedSnapshot:
         with self._lock:
-            # лента отдаётся только при изменении — UI не перерисовывает её зря
-            trades_changed = self._v_trades != self._last_trades_v
-            self._last_trades_v = self._v_trades
             return FeedSnapshot(
-                quote=self._quote,
+                quote=dict(self._quote) if self._quote else None,
                 book=self._book,
-                trades=list(self._trades) if trades_changed else [],
+                trades=list(self._trades),
                 connected=self._connected,
                 status=self._status,
-                last_message_at=self._last_message,
-                quote_version=self._v_quote,
-                book_version=self._v_book,
-                trades_version=self._v_trades,
-                messages=self._messages,
+                quote_version=self._quote_version,
+                book_version=self._book_version,
+                trades_version=self._trades_version,
+                last_update=self._last_update,
             )
 
-    def snapshot_trades(self) -> list[TapeTrade]:
-        """Полный список сделок (для принудительной перерисовки)."""
-        with self._lock:
-            return list(self._trades)
+    def _run(self) -> None:
+        if self.websocket_available:
+            self._run_websocket()
+        else:
+            self._run_polling()
 
-    def _set_status(self, text: str) -> None:
-        with self._lock:
-            self._status = text
-
-    # --- рабочий поток -------------------------------------------------------
-    def _run(self, generation: int) -> None:
+    def _run_websocket(self) -> None:
         backoff = 1.0
-        while not self._stop.is_set() and generation == self._generation:
-            if not self._ws_enabled:
-                self._run_rest_polling(generation)
+        while not self._stop.is_set():
+            instrument = self._instrument
+            if instrument is None:
                 return
             try:
                 token = self._client.access_token()
+                self._set_status("Подключение к потоку БКС…")
                 ws = websocket.WebSocketApp(
-                    config.BCS_WS_MARKET_DATA_URL,
+                    config.WS_URL,
                     header=[f"Authorization: Bearer {token}"],
-                    on_open=lambda w: self._on_open(w, generation),
-                    on_message=lambda w, m: self._on_message(w, m, generation),
-                    on_error=lambda w, e: self._on_error(e, generation),
-                    on_close=lambda w, *a: self._on_close(generation),
+                    on_open=self._on_open,
+                    on_message=self._on_message,
+                    on_error=self._on_error,
+                    on_close=self._on_close,
                 )
                 self._ws = ws
-                ws.run_forever(ping_interval=25, ping_timeout=10, skip_utf8_validation=True)
-            except Exception as exc:  # токен/сеть/библиотека
-                self._on_error(exc, generation)
+                ws.run_forever(ping_interval=25, ping_timeout=10)
+            except Exception as exc:
+                self._set_status(f"Поток недоступен: {exc}")
             finally:
-                self._close_ws()
-                with self._lock:
-                    self._connected = False
-            if self._stop.is_set() or generation != self._generation:
+                self._ws = None
+            if self._stop.is_set():
                 break
-            self._set_status(f"переподключение через {int(backoff)} с…")
+            with self._lock:
+                connected = self._connected
+            if not connected:
+                self._poll_once()
+            self._set_status(f"Переподключение через {int(backoff)} с…")
             self._stop.wait(backoff)
-            backoff = min(backoff * 2, 30.0)
+            backoff = min(backoff * 2, 20.0)
 
-    def _run_rest_polling(self, generation: int) -> None:
-        """Резерв без websocket-client: опрос стакана/котировок/ленты по REST."""
-        self._set_status("опрос по REST (WebSocket отключён)")
-        while not self._stop.is_set() and generation == self._generation:
+    def _on_open(self, ws: Any) -> None:
+        instrument = self._instrument
+        if instrument is None:
+            return
+        pairs = ((3, "Quotes"), (0, "OrderBook"), (2, "LastTrades"))
+        for data_type, _name in pairs:
+            payload: dict[str, Any] = {
+                "subscribeType": 0,
+                "dataType": data_type,
+                "instruments": [
+                    {"ticker": instrument.ticker, "classCode": instrument.class_code}
+                ],
+            }
+            if data_type == 0:
+                payload["depth"] = 20
+            ws.send(json.dumps(payload, ensure_ascii=False))
+        with self._lock:
+            self._connected = True
+            self._status = f"Поток БКС · {instrument.ticker}"
+
+    def _on_message(self, _ws: Any, message: str) -> None:
+        try:
+            payload = json.loads(message)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(payload, dict):
+            return
+        if payload.get("errors"):
+            error = payload["errors"]
+            text = (
+                error[0].get("message", "ошибка подписки")
+                if isinstance(error, list) and error and isinstance(error[0], dict)
+                else str(error)
+            )
+            self._set_status(f"Ошибка потока: {text}")
+            return
+        kind = str(payload.get("responseType") or "").lower()
+        instrument = self._instrument
+        ticker = instrument.ticker if instrument else ""
+        with self._lock:
+            self._last_update = datetime.now()
+            if kind == "quotes":
+                raw = payload.get("quotes") or payload.get("data") or payload
+                row = raw[0] if isinstance(raw, list) and raw else raw
+                if isinstance(row, dict):
+                    self._quote = parse_quote(row)
+                    self._quote_version += 1
+            elif kind == "orderbook":
+                self._book = parse_book(payload, ticker)
+                self._book_version += 1
+            elif kind == "lasttrades":
+                raw = payload.get("data") or payload.get("trades") or payload
+                rows = raw if isinstance(raw, list) else [raw]
+                for row in rows:
+                    if isinstance(row, dict):
+                        trade = _parse_trade(row)
+                        if trade:
+                            self._trades.appendleft(trade)
+                if rows:
+                    self._trades_version += 1
+
+    def _on_error(self, _ws: Any, error: Any) -> None:
+        self._set_status(f"Проблема потока: {error}")
+
+    def _on_close(self, _ws: Any, *_args: Any) -> None:
+        with self._lock:
+            self._connected = False
+            if not self._stop.is_set():
+                self._status = "Поток закрыт; переподключение…"
+
+    def _poll_once(self) -> None:
+        instrument = self._instrument
+        if instrument is None or self._stop.is_set():
+            return
+        try:
+            quotes = self._client.quote([instrument])
+            book = self._client.order_book(instrument)
+            trades = self._client.last_trades(instrument)
+            with self._lock:
+                self._quote = quotes.get(instrument.ticker)
+                self._book = book
+                self._trades.clear()
+                self._trades.extend(trades[:100])
+                self._connected = bool(self._quote or book.bids or book.asks)
+                self._status = (
+                    "REST-резерв · БКС" if self._connected else "Нет данных от БКС"
+                )
+                self._last_update = datetime.now()
+                self._quote_version += 1
+                self._book_version += 1
+                self._trades_version += 1
+        except Exception as exc:
+            self._set_status(f"REST-резерв: {exc}")
+
+    def _run_polling(self) -> None:
+        self._set_status("REST-опрос · WebSocket недоступен")
+        while not self._stop.is_set():
+            instrument = self._instrument
+            if instrument is None:
+                return
             try:
-                quote = self._client.quotes([(self._ticker, self._class_code)])
-                book = self._client.order_book(self._ticker, self._class_code)
-                trades = self._client.last_trades(self._ticker, self._class_code)
+                quotes = self._client.quote([instrument])
+                book = self._client.order_book(instrument)
+                trades = self._client.last_trades(instrument)
                 with self._lock:
-                    if generation != self._generation:
-                        return
-                    self._quote = quote.get(self._ticker.upper())
+                    self._quote = quotes.get(instrument.ticker)
                     self._book = book
                     self._trades.clear()
                     self._trades.extend(trades[:100])
-                    self._connected = True
-                    self._status = "REST-опрос"
-                    self._last_message = datetime.now()
-                    self._v_quote += 1
-                    self._v_book += 1
-                    self._v_trades += 1
-                    self._messages += 1
+                    self._connected = bool(
+                        self._quote or self._book.bids or self._book.asks
+                    )
+                    self._status = (
+                        "REST-опрос · БКС" if self._connected else "Нет данных от БКС"
+                    )
+                    self._last_update = datetime.now()
+                    self._quote_version += 1
+                    self._book_version += 1
+                    self._trades_version += 1
             except Exception as exc:
-                with self._lock:
-                    self._connected = False
-                    self._status = f"ошибка данных: {exc}"
-            self._stop.wait(0.5)
+                self._set_status(f"REST-опрос: {exc}")
+            self._stop.wait(1.5)
 
-    # --- обработчики WS ------------------------------------------------------
-    def _on_open(self, ws, generation: int) -> None:
-        if generation != self._generation:
-            return
-        instruments = [{"ticker": self._ticker, "classCode": self._class_code}]
-        for data_type in (DATA_QUOTES, DATA_ORDER_BOOK, DATA_TRADES):
-            message = {"subscribeType": 0, "dataType": data_type, "instruments": instruments}
-            if data_type == DATA_ORDER_BOOK:
-                message["depth"] = 20
-            try:
-                ws.send(json.dumps(message))
-            except Exception:
-                return
+    def _set_status(self, value: str) -> None:
         with self._lock:
-            self._connected = True
-            self._status = f"онлайн: {self._ticker} ({self._class_code})"
+            self._status = value
+            if "Проблема" in value or "Ошибка" in value or "недоступен" in value:
+                self._connected = False
 
-    def _on_message(self, ws, message: str, generation: int) -> None:
-        if generation != self._generation:
-            return
-        try:
-            data = json.loads(message)
-        except ValueError:
-            return
-        if not isinstance(data, dict):
-            return
-        response_type = str(data.get("responseType", ""))
-        if data.get("errors"):
-            error = data["errors"][0] if isinstance(data["errors"], list) else data["errors"]
-            text = error.get("message") if isinstance(error, dict) else str(error)
-            self._set_status(f"ошибка потока: {text}")
-            return
 
-        with self._lock:
-            if generation != self._generation:
-                return
-            self._last_message = datetime.now()
-            self._messages += 1
-            if response_type == "Quotes":
-                quote = parse_quotes(data).get(self._ticker.upper())
-                if quote:
-                    self._quote = quote
-                    self._v_quote += 1
-            elif response_type == "OrderBook":
-                self._book = parse_order_book(data, self._ticker, self._class_code)
-                self._v_book += 1
-            elif response_type == "LastTrades":
-                trade = self._parse_trade(data)
-                if trade:
-                    self._trades.appendleft(trade)
-                    self._v_trades += 1
+def _parse_trade(row: dict[str, Any]) -> TapeTrade | None:
+    value = row.get("dateTime") or row.get("time")
+    if not value:
+        return None
+    text = str(value)
+    if text.endswith("Z"):
+        text = text[:-1] + "+00:00"
+    try:
+        stamp = datetime.fromisoformat(text)
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return None
+    from .domain import dec
 
-    @staticmethod
-    def _parse_trade(data: dict) -> Optional[TapeTrade]:
-        dt = parse_dt(data.get("dateTime"))
-        if dt is None:
-            return None
-        try:
-            return TapeTrade(
-                price=float(data.get("price") or 0),
-                quantity=float(data.get("quantity") or 0),
-                side=str(data.get("side", "")).upper(),
-                time=dt,
-                volume=float(data.get("volume") or 0),
-            )
-        except (TypeError, ValueError):
-            return None
-
-    def _on_error(self, error, generation: int) -> None:
-        if generation != self._generation:
-            return
-        with self._lock:
-            self._connected = False
-            self._status = f"ошибка потока: {error}"
-
-    def _on_close(self, generation: int) -> None:
-        if generation != self._generation:
-            return
-        with self._lock:
-            self._connected = False
-            self._status = "поток закрыт, переподключение…"
+    return TapeTrade(
+        stamp,
+        dec(row.get("price")),
+        dec(row.get("quantity")),
+        str(row.get("side") or "").upper(),
+    )
