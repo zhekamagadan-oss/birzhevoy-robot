@@ -208,7 +208,7 @@ class TestPortfolio(unittest.TestCase):
     def _client(self, rows, limits=None):
         client = bcs.BcsClient("x")
         client.raw_portfolio = lambda: rows          # type: ignore[assignment]
-        client.cash_limits = lambda: (limits or (0.0, 0.0))   # type: ignore[assignment]
+        client.cash_limits = lambda: (*(limits or (0.0, 0.0)), 0.0)   # type: ignore[assignment]
         return client
 
     def test_position_parsed(self):
@@ -289,3 +289,105 @@ class TestAuthErrors(unittest.TestCase):
         text = bcs.describe_auth_error(Resp(), "trade-api-write")
         self.assertIn("invalid_grant", text)
         self.assertIn("Invalid refresh token", text)
+
+
+class TestPortfolioSchema(unittest.TestCase):
+    """Схема ответа БКС: деньги объектом, позиции дважды, лотность отдельно."""
+
+    def _client(self, rows, limits=(0.0, 0.0, 0.0)):
+        client = bcs.BcsClient("token")
+        client.raw_portfolio = lambda: rows           # type: ignore[assignment]
+        client.cash_limits = lambda: limits           # type: ignore[assignment]
+        return client
+
+    def test_money_counted_once(self):
+        rows = [
+            {"type": "moneyLimit", "quantity": {"type": "T0", "value": 5000.0}},
+            {"type": "moneyLimitAcquisition", "quantity": {"type": "T2", "value": 5000.0}},
+        ]
+        portfolio = self._client(rows).portfolio()
+        self.assertAlmostEqual(portfolio.cash_total, 5000.0, places=2)
+
+    def test_currency_code_and_locked(self):
+        rows = [{"type": "moneyLimit", "quantity": {"type": "T1", "value": 4731.5}}]
+        portfolio = self._client(rows, limits=(4000.0, 731.5, 4731.5)).portfolio()
+        self.assertAlmostEqual(portfolio.cash_total, 4731.5, places=2)
+        self.assertAlmostEqual(portfolio.cash_free, 4000.0, places=2)
+        self.assertAlmostEqual(portfolio.cash_blocked, 731.5, places=2)
+
+    def test_position_not_doubled(self):
+        row = {
+            "type": "depoLimit", "ticker": "SBER", "quantity": 10, "ratioQuantity": 10,
+            "balancePrice": 300.0, "currentPrice": 310.0,
+            "balanceValueRub": 3000.0, "currentValueRub": 3100.0,
+        }
+        rows = [row, {**row, "type": "depoLimitAcquisition"}]
+        portfolio = self._client(rows).portfolio()
+        self.assertEqual(len(portfolio.positions), 1)
+        position = portfolio.positions[0]
+        self.assertEqual(position.quantity, 10)
+        self.assertEqual(position.lot_size, 10)
+        self.assertAlmostEqual(position.value_rub, 3100.0, places=2)
+        self.assertAlmostEqual(portfolio.positions_value, 3100.0, places=2)
+
+    def test_quantity_as_dict_and_derived_price(self):
+        row = {
+            "type": "depoLimit", "ticker": "GAZP",
+            "quantity": {"type": "T1", "value": 100}, "ratioQuantity": 10,
+            "currentValueRub": 13000.0, "balanceValueRub": 12000.0,
+        }
+        position = self._client([row]).portfolio().positions[0]
+        self.assertEqual(position.quantity, 100)
+        self.assertAlmostEqual(position.current_price, 130.0, places=2)
+        self.assertAlmostEqual(position.pnl_rub, 1000.0, places=2)
+        self.assertGreater(position.pnl_percent, 8.0)
+
+    def test_total_value_is_cash_plus_securities(self):
+        rows = [
+            {"type": "moneyLimit", "quantity": {"type": "T0", "value": 4700.0}},
+            {"type": "depoLimit", "ticker": "SBER", "quantity": 1, "currentPrice": 300.0,
+             "currentValueRub": 300.0, "balanceValueRub": 300.0},
+        ]
+        portfolio = self._client(rows).portfolio()
+        self.assertAlmostEqual(portfolio.total_value, 5000.0, places=2)
+
+
+class TestOrderFallback(unittest.TestCase):
+    """422 REQUIRED_FIELD orderId на /orders/sync не должен ломать торговлю."""
+
+    def test_sync_retries_with_order_id(self):
+        client = bcs.BcsClient("token")
+        calls = []
+
+        def fake_request(method, url, *, params=None, body=None, retries=2):
+            calls.append(body)
+            if "orderId" in body:
+                return {"clientOrderId": body["clientOrderId"], "status": "1"}
+            raise bcs.BcsError("orderId", status=422)
+
+        client._request = fake_request            # type: ignore[assignment]
+        report = client.place_order(ticker="SBER", class_code="TQBR", side=1,
+                                    quantity=1, order_type=1, price=0.0, sync=True)
+        self.assertEqual(report.status, "1")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["orderId"], calls[0]["clientOrderId"])
+
+    def test_falls_back_to_async_endpoint(self):
+        client = bcs.BcsClient("token")
+        urls = []
+
+        def fake_request(method, url, *, params=None, body=None, retries=2):
+            urls.append(url)
+            if url.endswith("/orders/sync"):
+                raise bcs.BcsError("orderId", status=422)
+            if url.endswith("/orders") and method == "POST":
+                return {"clientOrderId": body["clientOrderId"], "status": "0"}
+            wanted = (params or {}).get("orderId")
+            return {"orders": [{"clientOrderId": wanted, "status": "2"}]}
+
+        client._request = fake_request            # type: ignore[assignment]
+        report = client.place_order(ticker="SBER", class_code="TQBR", side=2,
+                                    quantity=2, order_type=2, price=300.0, sync=True)
+        self.assertEqual(report.status, "2")
+        self.assertTrue(urls[0].endswith("/orders/sync"))
+        self.assertTrue(any(u.endswith("/orders") for u in urls))

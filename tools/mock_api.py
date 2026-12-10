@@ -131,8 +131,18 @@ class Handler(BaseHTTPRequestHandler):
             size = int((query.get("size") or ["10"])[0])
             tickers = body.get("tickers") or []
             self._send({"instruments": [self._instrument(t) for t in tickers][:size]})
-        elif path.endswith("/orders/sync") or path.endswith("/orders"):
-            self._create_order(self._body())
+        elif path.endswith("/orders/sync"):
+            body = self._body()
+            if not body.get("orderId"):
+                # ровно та ошибка, которую присылает живой сервер
+                self._send({"code": "REQUIRED_FIELD", "message": "orderId",
+                            "errors": [{"field": "orderId", "code": "REQUIRED_FIELD",
+                                        "message": "обязательное поле"}]}, 422)
+            else:
+                self._create_order(body)
+        elif "/operations/api/v1/orders" in path:
+            # асинхронное создание: отвечает только clientOrderId + status
+            self._create_order(self._body(), compact=True)
         elif path.endswith("/orders/cancel"):
             self._cancel_order(self._body().get("clientOrderId"))
         else:
@@ -147,16 +157,20 @@ class Handler(BaseHTTPRequestHandler):
         if "portfolio/api/v1/portfolio" in path:
             self._send(self._portfolio())
         elif "limit/api/v1/limits" in path:
+            # как в БКС: деньги приходят и в portfolio (moneyLimit/moneyLimitAcquisition), и здесь
             self._send({"data": {"moneyLimits": [
-                {"currency": "RUB", "currentBalance": 128540.0, "free": 128540.0,
-                 "blocked": 0.0, "openBalance": 128540.0}
+                {"currencyCode": "RUB", "exchange": "MOEX", "currentBalance": 128540.0,
+                 "free": 118540.0, "locked": 10000.0, "openBalance": 118540.0}
             ]}})
         elif path.endswith("/candles-chart"):
             self._send(self._candles(query))
         elif path.endswith("/order-book"):
             self._send(self._order_book(query))
         elif "operations/api/v1/orders" in path:
-            self._send({"orders": [self._order_view(o) for o in ORDERS.values()]})
+            wanted = (query.get("orderId") or [""])[0]
+            orders = [self._order_view(o) for o in ORDERS.values()
+                      if not wanted or o["clientOrderId"] == wanted]
+            self._send({"orders": orders})
         else:
             self._send({"type": "NOT_FOUND", "message": path}, 404)
 
@@ -245,27 +259,40 @@ class Handler(BaseHTTPRequestHandler):
         }
 
     def _portfolio(self) -> list[dict]:
-        money = {
-            "type": "moneyLimit", "account": "MOCK-0001", "exchange": "MOEX",
-            "ticker": "RUB", "displayName": "Рубль", "currency": "RUB",
-            "quantity": 128540.0, "currentValueRub": 128540.0, "balanceValueRub": 128540.0,
-        }
-        out = [money]
+        """Ответ как у GET /portfolio БКС (проверено по официальной документации).
+
+        · деньги: quantity — объект {type, value}, type = moneyLimit / moneyLimitAcquisition;
+          одна и та же сумма приходит двумя строками (T0/T2) — суммировать нельзя;
+        · бумаги: quantity — число штук, ratioQuantity — размер лота,
+          depoLimit и depoLimitAcquisition — одна и та же позиция.
+        """
+        money = 128540.0
+        out = []
+        for itype, term, value in (("moneyLimit", "T0", money),
+                                   ("moneyLimitAcquisition", "T2", money)):
+            out.append({
+                "type": itype, "account": "MOCK-0001", "exchange": "MOEX",
+                "ticker": "RUB", "displayName": "Рубль", "currencyCode": "RUB",
+                "quantity": {"type": term, "value": value},
+                "locked": 10000.0, "currentValueRub": value, "balanceValueRub": value,
+            })
         with STATE_LOCK:
             for ticker, qty in (("SBER", 50), ("GAZP", 100)):
                 price = PRICES.get(ticker, 100)
-                out.append({
-                    "type": "depoLimit", "account": "MOCK-0001", "exchange": "MOEX",
-                    "ticker": ticker, "displayName": META[ticker]["name"], "currency": "RUB",
-                    "quantity": qty, "locked": 0, "balancePrice": price * 0.99,
-                    "currentPrice": price, "balanceValueRub": price * qty * 0.99,
-                    "currentValueRub": price * qty, "unrealizedPL": price * qty * 0.01,
-                    "unrealizedPercentPL": 1.0, "board": "TQBR", "ratioQuantity": META[ticker]["lotSize"],
-                })
+                for itype in ("depoLimit", "depoLimitAcquisition"):
+                    out.append({
+                        "type": itype, "account": "MOCK-0001", "exchange": "MOEX",
+                        "ticker": ticker, "displayName": META[ticker]["name"], "currency": "RUB",
+                        "quantity": qty, "locked": 0, "balancePrice": price * 0.99,
+                        "currentPrice": price, "balanceValueRub": price * qty * 0.99,
+                        "currentValueRub": price * qty, "unrealizedPL": price * qty * 0.01,
+                        "unrealizedPercentPL": 1.0, "board": "TQBR",
+                        "ratioQuantity": META[ticker]["lotSize"],
+                    })
         return out
 
     # --- orders ------------------------------------------------------------
-    def _create_order(self, body: dict) -> None:
+    def _create_order(self, body: dict, compact: bool = False) -> None:
         client_order_id = body.get("clientOrderId") or str(uuid.uuid4())
         ticker = str(body.get("ticker", "")).upper()
         if ticker not in META:
@@ -296,7 +323,10 @@ class Handler(BaseHTTPRequestHandler):
                     "ticker": ticker, "side": side, "price": order["averagePrice"],
                     "quantity": order["orderQuantity"], "dateTime": now_iso(),
                 })
-        self._send(self._order_view(order))
+        if compact:
+            self._send({"clientOrderId": client_order_id, "status": "0"}, 200)
+        else:
+            self._send(self._order_view(order), 200)
 
     def _cancel_order(self, client_order_id: str) -> None:
         with STATE_LOCK:
@@ -306,7 +336,7 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if order["status"] in ("0", "1", "5", "10"):
                 order["status"] = "3"
-            self._send(self._order_view(order))
+        self._send({"clientOrderId": client_order_id, "status": "0"}, 200)
 
     @staticmethod
     def _order_view(order: dict) -> dict:

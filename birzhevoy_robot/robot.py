@@ -91,6 +91,27 @@ class Trade:
         return reward / risk if risk else None
 
     @property
+    def risk_points(self) -> float:
+        """Риск в пунктах цены: |вход − стоп| (пункт = шаг цены инструмента)."""
+        if not self.stop_price or not self.entry_price:
+            return 0.0
+        return abs(self.entry_price - self.stop_price)
+
+    @property
+    def reward_points(self) -> float:
+        """Потенциальная прибыль в пунктах: |тейк − вход|."""
+        if not self.take_price or not self.entry_price:
+            return 0.0
+        return abs(self.take_price - self.entry_price)
+
+    def pnl_points(self, step: float = 0.0) -> Optional[float]:
+        """Результат сделки в пунктах (без комиссии)."""
+        if self.exit_price is None or self.status is not TradeStatus.CLOSED:
+            return None
+        direction = 1 if self.side is Side.BUY else -1
+        return (self.exit_price - self.entry_price) * direction
+
+    @property
     def pnl(self) -> Optional[float]:
         if self.exit_price is None or self.status is not TradeStatus.CLOSED:
             return None
