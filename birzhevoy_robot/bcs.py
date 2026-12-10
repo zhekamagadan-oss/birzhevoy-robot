@@ -132,8 +132,12 @@ class OrderReport:
 
     @property
     def is_active(self) -> bool:
-        # Статусы BCS: 0 Новая, 1 Частично исполнена, 5 Заменена, 10 Ожидает подтверждения
-        return str(self.status) in {"0", "1", "5", "10"}
+        """Статусы заявки в BCS (сверено с официальным SDK Bcs.InvestApi).
+
+        1 — отменена, 2 — исполнена, 3 — активна. Старые «0/5/10» оставлены
+        на случай, если сервис вернёт расширенный набор.
+        """
+        return str(self.status) in {"3", "0", "5", "10"}
 
 
 @dataclass
@@ -405,18 +409,30 @@ class BcsClient:
         return parse_trades(payload)
 
     # --- справочник (лотность и т.п.) ---------------------------------------
-    def instrument(self, ticker: str, class_code: str) -> dict[str, Any]:
+    def instruments(self, tickers: list[str], size: int = 100) -> list[dict[str, Any]]:
+        """Справочник сразу по списку тикеров — один запрос вместо десяти.
+
+        Ответ бывает вида {instruments: [...]}, {"data": [...]} или просто списком,
+        поэтому разбираем все варианты.
+        """
+        wanted = [t.strip().upper() for t in tickers if t and t.strip()]
+        if not wanted:
+            return []
         payload = self._request(
             "POST", f"{config.BCS_INFORMATION_URL}/instruments/by-tickers",
-            params={"size": 10},
-            body={"tickers": [ticker]},
+            params={"size": max(size, len(wanted))},
+            body={"tickers": wanted},
         )
-        for item in _as_list(payload, ("instruments", "data", "items")):
+        return _as_list(payload, ("instruments", "data", "items"))
+
+    def instrument(self, ticker: str, class_code: str) -> dict[str, Any]:
+        items = self.instruments([ticker])
+        for item in items:
             if str(item.get("ticker", "")).upper() == ticker.upper():
                 if not item.get("classCode") or item.get("classCode") == class_code:
                     return item
-        for item in _as_list(payload, ("instruments", "data", "items")):
-            return item
+        if items:
+            return items[0]
         raise BcsError(f"Инструмент {ticker} не найден в справочнике")
 
     # --- счёт ----------------------------------------------------------------
@@ -551,24 +567,25 @@ class BcsClient:
         client_order_id = body["clientOrderId"]
         sync_url = f"{config.BCS_OPERATIONS_URL}/orders/sync"
         if sync:
-            # Живой /orders/sync отвечает 422 REQUIRED_FIELD "orderId", хотя в
-            # документации поля нет. Пробуем три варианта по порядку — какой-нибудь
-            # сервер примет, и заявка уйдёт с первого же запроса.
-            for extra in ({"orderId": client_order_id}, {}):
-                try:
-                    payload = self._request("POST", sync_url, body={**body, **extra})
-                except BcsError as exc:
-                    if exc.status not in (400, 404, 405, 422):
-                        raise                    # 401/403/429/5xx — не наша вина, пробрасываем
-                    self._sync_order_fallback_error = str(exc)
-                    continue
+            try:
+                payload = self._request("POST", sync_url, body=body)
                 return parse_order(payload, client_order_id=client_order_id,
                                    ticker=ticker, class_code=class_code, side=str(side))
+            except BcsError as exc:
+                # 400/404/405/422 — у сервиса своя валидация; уходим на асинхронный
+                # /orders с тем же телом. 401/403/429/5xx пробрасываем как есть.
+                if exc.status not in (400, 404, 405, 422):
+                    raise
+                self._sync_order_fallback_error = str(exc)
         # Асинхронное создание: тело без orderId, статус добираем опросом.
         payload = self._request("POST", f"{config.BCS_OPERATIONS_URL}/orders", body=body)
         report = parse_order(payload, client_order_id=client_order_id,
                              ticker=ticker, class_code=class_code, side=str(side))
         return self.order_status(client_order_id, fallback=report)
+
+    def order_failed(self, report: OrderReport) -> bool:
+        """БКС вернул заявку со статусом, отличным от активного/исполненного?"""
+        return str(report.status) not in {"", "2", "3", "0", "1", "5", "10"}
 
     def order_status(self, client_order_id: str, fallback: Optional[OrderReport] = None,
                      attempts: int = 3) -> OrderReport:
@@ -579,11 +596,15 @@ class BcsClient:
             try:
                 payload = self._request(
                     "GET", f"{config.BCS_OPERATIONS_URL}/orders",
-                    params={"orderIdType": "ClientOrderId", "orderId": client_order_id},
+                    # orderIdType: 1 — clientOrderId, 2 — биржевой номер (официальный SDK)
+                    params={"orderIdType": "1", "orderId": client_order_id},
                 )
             except BcsError:
                 break
+            # По ?orderId= сервис отвечает одним объектом, без него — списком.
             items = _as_list(payload, ("orders", "data", "items"))
+            if not items and isinstance(payload, dict) and payload.get("clientOrderId"):
+                items = [payload]
             for item in items:
                 if str(item.get("clientOrderId")) == client_order_id:
                     return parse_order(item, client_order_id=client_order_id,

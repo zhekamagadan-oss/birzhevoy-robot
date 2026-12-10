@@ -132,14 +132,8 @@ class Handler(BaseHTTPRequestHandler):
             tickers = body.get("tickers") or []
             self._send({"instruments": [self._instrument(t) for t in tickers][:size]})
         elif path.endswith("/orders/sync"):
-            body = self._body()
-            if not body.get("orderId"):
-                # ровно та ошибка, которую присылает живой сервер
-                self._send({"code": "REQUIRED_FIELD", "message": "orderId",
-                            "errors": [{"field": "orderId", "code": "REQUIRED_FIELD",
-                                        "message": "обязательное поле"}]}, 422)
-            else:
-                self._create_order(body)
+            # документированное тело: clientOrderId/side/orderType/orderQuantity/ticker/classCode/price
+            self._create_order(self._body())
         elif "/operations/api/v1/orders" in path:
             # асинхронное создание: отвечает только clientOrderId + status
             self._create_order(self._body(), compact=True)
@@ -258,6 +252,10 @@ class Handler(BaseHTTPRequestHandler):
             "bids": bids, "asks": asks,
         }
 
+    def _holdings(self) -> dict[str, int]:
+        with STATE_LOCK:
+            return {"SBER": 50, "GAZP": 100}
+
     def _portfolio(self) -> list[dict]:
         """Ответ как у GET /portfolio БКС (проверено по официальной документации).
 
@@ -301,9 +299,17 @@ class Handler(BaseHTTPRequestHandler):
             return
         side = str(body.get("side", "1"))
         order_type = str(body.get("orderType", "1"))
+        quantity = int(body.get("orderQuantity") or 1)
+        held = self._holdings().get(ticker, 0)
+        if side == "2" and quantity > held:
+            self._send({"code": "VALIDATION_ERROR",
+                        "message": f"недостаточно бумаг {ticker}: на счёте {held} шт",
+                        "errors": [{"field": "orderQuantity", "code": "VALIDATION_ERROR",
+                                    "message": f"доступно {held} шт"}]}, 422)
+            return
         price = float(body.get("price") or PRICES[ticker])
         order = {
-            "clientOrderId": client_order_id, "status": "0", "side": side, "orderType": order_type,
+            "clientOrderId": client_order_id, "status": "3", "side": side, "orderType": order_type,
             "ticker": ticker, "classCode": "TQBR",
             "orderQuantity": int(body.get("orderQuantity") or 1),
             "filledQuantity": 0, "price": price, "averagePrice": 0.0,
@@ -324,7 +330,7 @@ class Handler(BaseHTTPRequestHandler):
                     "quantity": order["orderQuantity"], "dateTime": now_iso(),
                 })
         if compact:
-            self._send({"clientOrderId": client_order_id, "status": "0"}, 200)
+            self._send({"clientOrderId": client_order_id, "status": order["status"]}, 200)
         else:
             self._send(self._order_view(order), 200)
 
@@ -334,9 +340,9 @@ class Handler(BaseHTTPRequestHandler):
             if order is None:
                 self._send({"type": "NOT_FOUND", "message": "order not found"}, 404)
                 return
-            if order["status"] in ("0", "1", "5", "10"):
-                order["status"] = "3"
-        self._send({"clientOrderId": client_order_id, "status": "0"}, 200)
+            if order["status"] == "3":
+                order["status"] = "1"
+        self._send({"clientOrderId": client_order_id, "status": order.get("status", "3")}, 200)
 
     @staticmethod
     def _order_view(order: dict) -> dict:

@@ -38,9 +38,16 @@ TAKE_LINE = QColor(22, 199, 132, 230)
 
 @dataclass
 class PriceLevels:
+    """Уровни будущей/текущей сделки.
+
+    side — направление: строка BUY/SELL. От неё зависит подпись и цвет уровней,
+    чтобы на графике было видно, чего ждём: роста (покупка) или падения (продажа).
+    """
+
     entry: Optional[float] = None
     stop: Optional[float] = None
     take: Optional[float] = None
+    side: str = "BUY"
 
 
 class CandlesChart(QWidget):
@@ -67,6 +74,10 @@ class CandlesChart(QWidget):
         self._timeframe = timeframe
         self._offset = 0
         self.update()
+
+    def _entry_color(self):
+        """Цвет входа: зелёный для покупки, красный для продажи — видно направление."""
+        return QColor("#22c55e") if str(self._levels.side).upper() != "SELL" else QColor("#f6465d")
 
     def set_levels(self, levels: PriceLevels) -> None:
         self._levels = levels
@@ -214,9 +225,10 @@ class CandlesChart(QWidget):
 
         # --- уровни (стоп/тейк/вход); далёкие — стрелкой у верхнего/нижнего края
         for value, color, caption in (
-            (self._levels.take, TAKE_LINE, "TP"),
-            (self._levels.stop, STOP_LINE, "SL"),
-            (self._levels.entry, PRICE_LINE, "Вход"),
+            (self._levels.take, TAKE_LINE, "Тейк"),
+            (self._levels.stop, STOP_LINE, "Стоп"),
+            (self._levels.entry, self._entry_color(),
+             "Продажа" if str(self._levels.side).upper() == "SELL" else "Покупка"),
         ):
             if not value:
                 continue
@@ -276,10 +288,21 @@ class CandlesChart(QWidget):
         span = (hi - lo) or 1.0
         buckets = [0.0] * bins
         for candle in candles:
-            mid = (candle.high + candle.low + candle.close) / 3
-            idx = int((mid - lo) / span * bins)
-            idx = min(max(idx, 0), bins - 1)
-            buckets[idx] += max(candle.volume, 1.0)
+            # объём раскладываем по диапазону свечи, а не только точкой:
+            # иначе профиль рисует случайные пики по одной цене
+            low_idx = int((candle.low - lo) / span * bins)
+            high_idx = int((candle.high - lo) / span * bins)
+            low_idx = min(max(low_idx, 0), bins - 1)
+            high_idx = min(max(high_idx, 0), bins - 1)
+            touched = max(1, high_idx - low_idx + 1)
+            share = max(candle.volume, 1.0) / touched
+            for idx in range(low_idx, high_idx + 1):
+                buckets[idx] += share
+        # чуть сглаживаем, чтобы профиль читался как зона, а не как шум
+        smooth = list(buckets)
+        for i in range(1, bins - 1):
+            smooth[i] = (buckets[i - 1] + buckets[i] * 2 + buckets[i + 1]) / 4
+        buckets = smooth
         top = max(buckets) or 1.0
         h = rect.height() / bins
         painter.setPen(QPen(PROFILE_EDGE))

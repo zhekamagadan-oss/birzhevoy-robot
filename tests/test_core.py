@@ -10,7 +10,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from birzhevoy_robot import bcs, config  # noqa: E402
+from birzhevoy_robot import bcs, config, robot  # noqa: E402
 from birzhevoy_robot.robot import (  # noqa: E402
     Side, Trade, TradeBook, TradeStatus, levels_from_percent, order_cost, validate_levels,
 )
@@ -353,24 +353,24 @@ class TestPortfolioSchema(unittest.TestCase):
 
 
 class TestOrderFallback(unittest.TestCase):
-    """422 REQUIRED_FIELD orderId на /orders/sync не должен ломать торговлю."""
+    """Отправка заявки: единственное документированное тело и запасной путь."""
 
-    def test_sync_retries_with_order_id(self):
+    def test_documented_body_has_no_order_id(self):
         client = bcs.BcsClient("token")
-        calls = []
+        seen = {}
 
         def fake_request(method, url, *, params=None, body=None, retries=2):
-            calls.append(body)
-            if "orderId" in body:
-                return {"clientOrderId": body["clientOrderId"], "status": "1"}
-            raise bcs.BcsError("orderId", status=422)
+            seen.update(body)
+            return {"clientOrderId": body["clientOrderId"], "status": "2"}
 
         client._request = fake_request            # type: ignore[assignment]
         report = client.place_order(ticker="SBER", class_code="TQBR", side=1,
-                                    quantity=1, order_type=1, price=0.0, sync=True)
-        self.assertEqual(report.status, "1")
-        self.assertEqual(len(calls), 1)
-        self.assertEqual(calls[0]["orderId"], calls[0]["clientOrderId"])
+                                    quantity=10, order_type=1, price=0.0, sync=True)
+        self.assertEqual(report.status, "2")
+        self.assertNotIn("orderId", seen)         # лишнее поле = 422 REQUIRED_FIELD
+        self.assertEqual(seen["side"], "1")
+        self.assertEqual(seen["orderType"], "1")
+        self.assertEqual(seen["orderQuantity"], 10)
 
     def test_falls_back_to_async_endpoint(self):
         client = bcs.BcsClient("token")
@@ -381,13 +381,93 @@ class TestOrderFallback(unittest.TestCase):
             if url.endswith("/orders/sync"):
                 raise bcs.BcsError("orderId", status=422)
             if url.endswith("/orders") and method == "POST":
-                return {"clientOrderId": body["clientOrderId"], "status": "0"}
-            wanted = (params or {}).get("orderId")
-            return {"orders": [{"clientOrderId": wanted, "status": "2"}]}
+                return {"clientOrderId": body["clientOrderId"], "status": "3"}
+            # статус по clientOrderId: orderIdType=1, ответ одним объектом
+            self.assertEqual((params or {}).get("orderIdType"), "1")
+            return {"clientOrderId": (params or {}).get("orderId"), "status": "2",
+                    "filledQuantity": 10, "averagePrice": 300.0}
 
         client._request = fake_request            # type: ignore[assignment]
         report = client.place_order(ticker="SBER", class_code="TQBR", side=2,
-                                    quantity=2, order_type=2, price=300.0, sync=True)
-        self.assertEqual(report.status, "2")
+                                    quantity=10, order_type=2, price=300.0, sync=True)
         self.assertTrue(urls[0].endswith("/orders/sync"))
         self.assertTrue(any(u.endswith("/orders") for u in urls))
+        self.assertEqual(report.status, "2")
+        self.assertEqual(report.filled_quantity, 10)
+
+
+class TestOrderStatuses(unittest.TestCase):
+    """Статусы BCS: 1 отменена, 2 исполнена, 3 активна (сверено с официальным SDK)."""
+
+    def test_active_statuses(self):
+        self.assertTrue(bcs.OrderReport(client_order_id="x", status="3").is_active)
+        self.assertFalse(bcs.OrderReport(client_order_id="x", status="2").is_active)
+        self.assertFalse(bcs.OrderReport(client_order_id="x", status="1").is_active)
+
+    def test_status_text(self):
+        self.assertEqual(robot.describe_status("1"), "отменена")
+        self.assertEqual(robot.describe_status("2"), "исполнена")
+        self.assertTrue(robot.describe_status("3").startswith("активна"))
+
+    def test_position_only_for_filled(self):
+        book = robot.TradeBook()
+        pending = robot.Trade(ticker="SBER", class_code="TQBR", side=robot.Side.BUY,
+                              lots=1, lot_size=10, entry_price=300.0,
+                              status=robot.TradeStatus.NEW)
+        filled = robot.Trade(ticker="SBER", class_code="TQBR", side=robot.Side.BUY,
+                             lots=1, lot_size=10, entry_price=300.0,
+                             status=robot.TradeStatus.ACTIVE)
+        book.add(pending)
+        book.add(filled)
+        self.assertEqual(len(book.active()), 2)
+        self.assertEqual(len(book.positions()), 1)
+        self.assertEqual(book.position_size("SBER"), 10)
+
+
+class TestSellDirection(unittest.TestCase):
+    """Продажа: стоп сверху, тейк снизу, и это видно в уровнях сделки."""
+
+    def test_levels_for_sell(self):
+        stop, take = robot.levels_from_percent(robot.Side.SELL, 300.0, 1.0, 2.0)
+        self.assertGreater(stop, 300.0)
+        self.assertLess(take, 300.0)
+
+    def test_validate_sell(self):
+        ok, _ = robot.validate_levels(robot.Side.SELL, 300.0, 303.0, 294.0)
+        self.assertTrue(ok)
+        bad, message = robot.validate_levels(robot.Side.SELL, 300.0, 297.0, 294.0)
+        self.assertFalse(bad)
+        self.assertTrue(message)
+
+    def test_trade_keeps_levels_at_entry(self):
+        trade = robot.Trade(ticker="SBER", class_code="TQBR", side=robot.Side.SELL,
+                            lots=1, lot_size=10, entry_price=300.0,
+                            stop_price=303.0, take_price=294.0,
+                            status=robot.TradeStatus.ACTIVE)
+        # пользователь потом поменял поля формы — журнал не должен «поплыть»
+        trade.stop_price = None
+        self.assertEqual(trade.stop, 303.0)
+        self.assertAlmostEqual(trade.risk_points, 3.0)
+        self.assertAlmostEqual(trade.reward_points, 6.0)
+
+    def test_sell_without_position_is_blocked(self):
+        ok, message = robot.check_side_affordable(robot.Side.SELL, "ROSN", 10, {}, 4000.0, 300.0)
+        self.assertFalse(ok)
+        self.assertIn("нет бумаг", message)
+
+    def test_sell_more_than_have_is_blocked(self):
+        ok, message = robot.check_side_affordable(
+            robot.Side.SELL, "ROSN", 20, {"ROSN": 10.0}, 4000.0, 300.0)
+        self.assertFalse(ok)
+        self.assertIn("20", message)
+
+    def test_sell_with_position_is_allowed(self):
+        ok, _ = robot.check_side_affordable(
+            robot.Side.SELL, "ROSN", 10, {"ROSN": 10.0}, 0.0, 300.0)
+        self.assertTrue(ok)
+
+    def test_buy_without_money_is_blocked(self):
+        ok, message = robot.check_side_affordable(
+            robot.Side.BUY, "SBER", 10, {}, 500.0, 300.0)
+        self.assertFalse(ok)
+        self.assertIn("Не хватает денег", message)
