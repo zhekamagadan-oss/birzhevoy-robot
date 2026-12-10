@@ -1,188 +1,202 @@
-"""Головые тесты ядра (без GUI и сети).
+"""Тесты логики без GUI и без сети: unittest, запускаются `python3 -m unittest`."""
 
-Запуск:  python3 -m pytest tests/test_core.py -q
-   или:   python3 tests/test_core.py
-"""
+from __future__ import annotations
 
-import io
 import os
 import sys
 import tempfile
-import zipfile
+import unittest
 from pathlib import Path
 
-import pytest
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-# путь к пакету
-ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT))
-
-from birzhevoy_robot import config
-from birzhevoy_robot import db, indicators, strategies as st, reports as rep
-from birzhevoy_robot import knowledge, bcs, market, logbook, update
+from birzhevoy_robot import bcs, config  # noqa: E402
+from birzhevoy_robot.robot import (  # noqa: E402
+    Side, Trade, TradeBook, TradeStatus, levels_from_percent, order_cost, validate_levels,
+)
+from birzhevoy_robot.storage import Settings, TradeLog  # noqa: E402
 
 
-@pytest.fixture()
-def storage(tmp_path):
-    s = db.Storage(tmp_path / "t.sqlite")
-    yield s
-    s.close()
+class TestParsers(unittest.TestCase):
+    def test_parse_candles(self):
+        payload = {"bars": [
+            {"time": "2026-12-10T10:05:00.000+03:00", "open": 1, "high": 2, "low": 0.5, "close": 1.5, "volume": 10},
+            {"time": "2026-12-10T10:00:00.000+03:00", "open": 1, "high": 1.9, "low": 0.6, "close": 1.4, "volume": 9},
+        ]}
+        candles = bcs._parse_candles(payload)
+        self.assertEqual(len(candles), 2)
+        self.assertLess(candles[0].time, candles[1].time)   # отсортированы по времени
+        self.assertEqual(candles[1].close, 1.5)
+
+    def test_parse_quotes(self):
+        payload = [{"ticker": "SBER", "classCode": "TQBR", "bid": 300.1, "offer": 300.2,
+                    "last": 300.15, "change": 1.5, "changeRate": 0.5}]
+        quotes = bcs.parse_quotes(payload)
+        self.assertIn("SBER", quotes)
+        self.assertAlmostEqual(quotes["SBER"].mid, 300.15, places=4)
+
+    def test_parse_order_book(self):
+        payload = {"ticker": "SBER", "classCode": "TQBR",
+                   "bids": [{"price": 10, "quantity": 5}, {"price": 11, "quantity": 1}],
+                   "asks": [{"price": 13, "quantity": 2}, {"price": 12, "quantity": 3}]}
+        book = bcs.parse_order_book(payload, "SBER", "TQBR")
+        self.assertEqual([l.price for l in book.bids], [11, 10])   # биды по убыванию
+        self.assertEqual([l.price for l in book.asks], [12, 13])   # аски по возрастанию
+
+    def test_parse_trades(self):
+        payload = [{"price": 100, "quantity": 3, "side": "buy", "dateTime": "2026-12-10T10:00:00Z"}]
+        trades = bcs.parse_trades(payload)
+        self.assertEqual(trades[0].side, "BUY")
+        self.assertEqual(trades[0].quantity, 3)
+
+    def test_parse_order_response(self):
+        payload = {"data": [{"clientOrderId": "abc", "status": "2", "orderQuantity": 10,
+                             "filledQuantity": 10, "averagePrice": 301.5}]}
+        report = bcs.parse_order(payload)
+        self.assertEqual(report.client_order_id, "abc")
+        self.assertEqual(report.filled_quantity, 10)
+        self.assertFalse(report.is_active)
 
 
-def test_db_assignment_and_history(storage):
-    storage.set_assignment("SBER", "По каналу", True, "Приоритетный")
-    a = storage.get_assignment("SBER")
-    assert a["strategy"] == "По каналу"
-    assert a["enabled"] == 1
-    hist = storage.assignment_history("SBER")
-    assert len(hist) >= 1
+class TestRobotLevels(unittest.TestCase):
+    def test_validate_buy_levels(self):
+        ok, _ = validate_levels(Side.BUY, 100, 98, 104)
+        self.assertTrue(ok)
+        bad, message = validate_levels(Side.BUY, 100, 101, 104)
+        self.assertFalse(bad)
+        self.assertIn("стоп-лосс", message)
+
+    def test_validate_sell_levels(self):
+        ok, _ = validate_levels(Side.SELL, 100, 102, 96)
+        self.assertTrue(ok)
+        bad, _ = validate_levels(Side.SELL, 100, 98, 96)
+        self.assertFalse(bad)
+
+    def test_percent_levels(self):
+        stop, take = levels_from_percent(Side.BUY, 100.0, 2.0, 5.0)
+        self.assertAlmostEqual(stop, 98.0)    # покупка: стоп ниже входа
+        self.assertAlmostEqual(take, 105.0)   # покупка: тейк выше входа
+        stop, take = levels_from_percent(Side.SELL, 100.0, 2.0, 5.0)
+        self.assertAlmostEqual(stop, 102.0)   # продажа: стоп выше входа
+        self.assertAlmostEqual(take, 95.0)    # продажа: тейк ниже входа
+
+    def test_exit_signals_buy(self):
+        book = TradeBook()
+        trade = Trade("SBER", "TQBR", Side.BUY, 1, 10, 100.0, stop_price=98.0,
+                      take_price=104.0, status=TradeStatus.ACTIVE)
+        book.add(trade)
+        self.assertEqual(book.check_exits(101.0), [])
+        signals = book.check_exits(97.5)
+        self.assertEqual(signals[0].reason, "стоп-лосс")
+        signals = book.check_exits(104.5)
+        self.assertEqual(signals[0].reason, "тейк-профит")
+
+    def test_exit_signals_sell(self):
+        book = TradeBook()
+        trade = Trade("GAZP", "TQBR", Side.SELL, 2, 10, 200.0, stop_price=204.0,
+                      take_price=190.0, status=TradeStatus.ACTIVE)
+        book.add(trade)
+        self.assertEqual(book.check_exits(198.0), [])
+        self.assertEqual(book.check_exits(205.0)[0].reason, "стоп-лосс")
+        self.assertEqual(book.check_exits(189.0)[0].reason, "тейк-профит")
+
+    def test_new_trade_ignored_by_exits(self):
+        book = TradeBook()
+        book.add(Trade("SBER", "TQBR", Side.BUY, 1, 10, 100.0, stop_price=99.0,
+                       status=TradeStatus.NEW))
+        self.assertEqual(book.check_exits(90.0), [])
+
+    def test_pnl_and_stats(self):
+        trade = Trade("SBER", "TQBR", Side.BUY, 1, 10, 100.0, status=TradeStatus.CLOSED,
+                      exit_price=105.0)
+        self.assertGreater(trade.pnl, 40)          # 50 ₽ минус комиссия
+        book = TradeBook()
+        book.add(trade)
+        book.add(Trade("SBER", "TQBR", Side.BUY, 1, 10, 100.0, status=TradeStatus.CLOSED,
+                       exit_price=98.0))
+        stats = book.stats()
+        self.assertEqual(stats["closed"], 2)
+        self.assertEqual(stats["wins"], 1)
+        self.assertAlmostEqual(stats["winrate"], 50.0)
+
+    def test_quantity_uses_lot_size(self):
+        trade = Trade("SBER", "TQBR", Side.BUY, 3, 10, 100.0)
+        self.assertEqual(trade.quantity, 30)
+        self.assertAlmostEqual(order_cost(100.0, 3, 10), 3000.0)
+
+    def test_side_codes(self):
+        self.assertEqual(Side.BUY.bcs_code, "1")
+        self.assertEqual(Side.SELL.bcs_code, "2")
+        self.assertEqual(Side.BUY.opposite, Side.SELL)
 
 
-def test_reports_closed_cycles_and_summary(storage):
-    # один прибыльный цикл SBER (BUY 100@280, SELL 100@284)
-    storage.add_fill(ticker="SBER", side="BUY", qty=100, price=280.0,
-                     ts="2026-06-01T10:00:00+00:00", strategy_id="По стакану",
-                     strategy_version="0.1", source="manual", commission=1.0)
-    storage.add_fill(ticker="SBER", side="SELL", qty=100, price=284.0,
-                     ts="2026-06-01T14:00:00+00:00", strategy_id="По стакану",
-                     strategy_version="0.1", source="manual", commission=1.0)
-    cycles = rep.build_closed_cycles(storage, ticker="SBER")
-    assert len(cycles) == 1
-    c = cycles[0]
-    assert c.qty == 100
-    assert c.net == pytest.approx((284 - 280) * 100 - 2.0)  # 400 - 2 = 398
-    s = rep.summarize(cycles)
-    assert s.total_closed == 1 and s.profitable == 1 and s.win_rate == 100.0
+class TestStorage(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def test_settings_roundtrip(self):
+        settings = Settings(self.dir / "settings.json")
+        settings.set("ticker", "GAZP")
+        settings.store_token("secret-token")
+        settings.save()
+        again = Settings(self.dir / "settings.json")
+        self.assertEqual(again.get("ticker"), "GAZP")
+        self.assertEqual(again.load_token(), "secret-token")
+        self.assertTrue(again.watchlist)
+
+    def test_watchlist_add(self):
+        settings = Settings(self.dir / "settings.json")
+        settings.add_to_watchlist({"ticker": "aflt", "classCode": "tqbr", "name": "Аэрофлот", "lotSize": 10})
+        self.assertEqual(settings.watchlist[0]["ticker"], "AFLT")
+        self.assertEqual(settings.watchlist[0]["classCode"], "TQBR")
+
+    def test_trade_log(self):
+        log = TradeLog(self.dir / "log.sqlite3")
+        log.log("order", ticker="SBER", side="Покупка", quantity=10, price=300.0, detail="ok")
+        rows = log.recent()
+        self.assertEqual(len(rows), 1)
+        log.close()
+
+    @unittest.skipIf(os.getuid() == 0, "root игнорирует права файлов")
+    def test_settings_file_mode(self):
+        settings = Settings(self.dir / "settings.json")
+        settings.save()
+        mode = oct((self.dir / "settings.json").stat().st_mode & 0o777)
+        self.assertEqual(mode, "0o600")
 
 
-def test_indicators_keltner_and_breakout():
-    # длина канала совпадает с числом баров
-    candles0 = [{"o": 100, "h": 102, "l": 99, "c": 100}]
-    assert len(indicators.keltner_channel(candles0, ema_period=2, atr_period=2, k=2.0)) == 1
+class TestOrderPayload(unittest.TestCase):
+    def test_payload_without_network(self):
+        """Проверяем формирование тела заявки, подменяя транспорт клиента."""
+        client = bcs.BcsClient("token", config.BCS_CLIENT_ID_WRITE)
+        captured = {}
 
-    # изолированная проверка детектора пробоя: цена выше верхней границы канала
-    from birzhevoy_robot.indicators import ChannelResult
-    channels = [ChannelResult(mid=100, upper=105, lower=95, ema_period=2,
-                              atr_period=2, k=2.0) for _ in range(3)]
-    candles = [
-        {"o": 100, "h": 110, "l": 99, "c": 108},
-        {"o": 108, "h": 112, "l": 107, "c": 110},
-        {"o": 110, "h": 115, "l": 109, "c": 113},
-    ]
-    cands = indicators.detect_channel_breakout(candles, channels, buffer_ticks=0.0, confirm_bars=1)
-    assert any(c.direction == "LONG" for c in cands)
-    # подтверждение: цена остаётся вне границы на следующем баре
-    assert all(c.confirmed for c in cands if c.direction == "LONG")
+        def fake_request(method, url, params=None, body=None, retries=2):
+            captured.update({"method": method, "url": url, "body": body})
+            return {"clientOrderId": body["clientOrderId"], "status": "2",
+                    "orderQuantity": body["orderQuantity"], "filledQuantity": body["orderQuantity"],
+                    "averagePrice": body["price"]}
 
+        client._request = fake_request  # type: ignore[assignment]
+        report = client.place_order(ticker="SBER", class_code="TQBR", side=1, order_type=2,
+                                    quantity=50, price=301.25)
+        self.assertTrue(captured["url"].endswith("/orders/sync"))
+        self.assertEqual(captured["body"]["side"], "1")
+        self.assertEqual(captured["body"]["orderType"], "2")
+        self.assertEqual(captured["body"]["orderQuantity"], 50)
+        self.assertAlmostEqual(captured["body"]["price"], 301.25)
+        self.assertEqual(report.filled_quantity, 50)
 
-def test_orchestrator_blocks_without_fresh_data():
-    from birzhevoy_robot.strategies import MarketContext, run_orchestrator
-    ctx = MarketContext(data_fresh=False)
-    res = run_orchestrator(ctx, strategy="По каналу", automation="Только сигналы")
-    assert res.state.value == "BLOCK_DATA"
-    assert res.explain_no_entry
-
-
-def test_knowledge_cards_have_sources():
-    cards = knowledge.get_cards()
-    assert len(cards) >= 8
-    for c in cards:
-        assert c.sources
-        assert c.evidence in ("research", "concept", "conflicting")
-
-
-def test_bcs_no_network_graceful():
-    client = bcs.BcsClient()
-    assert client.exchange_token() is False
-    pf = client.get_portfolio()
-    assert pf.error is not None
-    # секреты очищаются
-    client.set_refresh_token("dummy")
-    assert client.has_refresh_token
-    client.clear_secrets()
-    assert not client.has_refresh_token
-
-
-def test_market_csv_load(tmp_path):
-    csv = tmp_path / "c.csv"
-    csv.write_text("ts,o,h,l,c,v\n2026-01-01T10:00,a,202,199,201,100\n".replace("a", "200"))
-    candles = market.load_candles_csv(csv)
-    assert len(candles) == 1
-    assert candles[0].c == 201.0
-
-
-def test_logbook_export_sanitized(storage, tmp_path):
-    storage.add_event("system", "test event with token=SECRET123", level="info")
-    storage.add_fill(ticker="SBER", side="BUY", qty=10, price=1.0, ts="2026-06-01T10:00:00+00:00")
-    out = tmp_path / "log.zip"
-    res = logbook.export_sanitized_archive(storage, out, categories=["system"])
-    assert out.exists()
-    assert res["events"] >= 1
-    # проверяем, что секрет не попал в архив
-    with zipfile.ZipFile(out) as zf:
-        data = zf.read("events.jsonl").decode("utf-8")
-        assert "SECRET123" not in data  # должен быть замаскирован/удалён
-
-
-def test_update_verify_package(tmp_path):
-    # строим минимальный .brupdate без подписи (fallback: хеши/структура)
-    pkg = tmp_path / "upd.brupdate"
-    file_bytes = b"print('hello')\n"
-    manifest = {
-        "product": "birzhevoy-robot",
-        "version": "0.9.0",
-        "version_code": config.APP_VERSION_CODE + 1,
-        "files": [{"path": "app_patch.py", "size": len(file_bytes),
-                   "sha256": update.sha256_of(file_bytes), "op": "replace"}],
-        "notes": "demo",
-        "signature": None,
-    }
-    with zipfile.ZipFile(pkg, "w") as zf:
-        zf.writestr("manifest.json", __import__("json").dumps(manifest))
-        zf.writestr("app_patch.py", file_bytes)
-    rep = update.verify_package(pkg, config.UPDATE_TRUSTED_PUBLIC_KEY_PEM, config.APP_VERSION_CODE)
-    assert rep.ok is True
-    assert rep.status == "проверено"
-    # anti-rollback: тот же version_code должен отклоняться
-    manifest2 = dict(manifest, version_code=config.APP_VERSION_CODE)
-    pkg2 = tmp_path / "upd2.brupdate"
-    with zipfile.ZipFile(pkg2, "w") as zf:
-        zf.writestr("manifest.json", __import__("json").dumps(manifest2))
-        zf.writestr("app_patch.py", file_bytes)
-    rep2 = update.verify_package(pkg2, config.UPDATE_TRUSTED_PUBLIC_KEY_PEM, config.APP_VERSION_CODE)
-    assert rep2.ok is False
-    assert rep2.status == "anti-rollback"
-
-
-def test_github_compare_version():
-    from birzhevoy_robot import github_update as gh
-    newer = {"version_code": config.APP_VERSION_CODE + 1, "min_app_version_code": 1, "version": "x"}
-    assert gh.compare_version(newer)["update_available"] is True
-    older = {"version_code": config.APP_VERSION_CODE, "min_app_version_code": 1, "version": "x"}
-    assert gh.compare_version(older)["update_available"] is False
-    # несовместимо: min_app выше текущей
-    incompat = {"version_code": config.APP_VERSION_CODE + 5, "min_app_version_code": config.APP_VERSION_CODE + 10}
-    assert gh.compare_version(incompat)["update_available"] is False
-
-
-def test_update_apply_roundtrip(tmp_path):
-    # используем собранный релиз (реально подписанный) из releases/
-    pkg = ROOT / "releases" / "update.brupdate"
-    if not pkg.exists():
-        pytest.skip("релиз не собран (запустите tools/build_release.py)")
-    rep = update.verify_package(pkg, config.UPDATE_TRUSTED_PUBLIC_KEY_PEM, config.APP_VERSION_CODE)
-    assert rep.ok is True
-    staging = tmp_path / "staging"
-    extracted = update.stage_extract(pkg, staging, rep)
-    assert len(extracted) >= 1
-    install = tmp_path / "install"
-    (install / "birzhevoy_robot").mkdir(parents=True)
-    res = update.apply_staged_to_install(staging, install, rep, tmp_path / "backup")
-    assert len(res["copied"]) == len(rep.files)
-    # файл действительно скопирован
-    assert (install / rep.files[0]["path"]).exists()
-    assert (tmp_path / "backup").exists()
+    def test_limit_requires_price(self):
+        client = bcs.BcsClient("token", config.BCS_CLIENT_ID_WRITE)
+        with self.assertRaises(bcs.BcsError):
+            client.place_order(ticker="SBER", class_code="TQBR", side=1, order_type=2,
+                               quantity=1, price=None)
 
 
 if __name__ == "__main__":
-    raise SystemExit(pytest.main([__file__, "-q"]))
+    unittest.main(verbosity=2)

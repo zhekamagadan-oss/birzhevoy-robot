@@ -1,20 +1,24 @@
-# Runtime / локальные данные
-data/
+# Python
 __pycache__/
-*.pyc
-*.pyo
-.arena/
-*.sqlite
-*.db
-*.log
-
-# Сборки/скриншоты вне репо
-*.zip
-shots/
-
-# Приватный ключ подписи (он ВНЕ репозитория — см. birzhevoy_keys/)
-update_signing_ed25519.pem
-
-# Python env
+*.py[cod]
+*.egg-info/
 .venv/
 venv/
+.pytest_cache/
+
+# Локальные секреты и пользовательские данные
+.env
+credentials.json
+*.token
+settings.local.json
+
+# БД журнала (создаётся при работе приложения)
+*.sqlite3
+*.sqlite3-journal
+*.db
+
+# ОС/редакторы
+.DS_Store
+*.swp
+.idea/
+.vscode/

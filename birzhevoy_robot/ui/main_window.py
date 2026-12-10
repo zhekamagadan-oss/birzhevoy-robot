@@ -1,0 +1,1279 @@
+"""Главное окно «Биржевой робот»: наблюдение за акциями и торговля через BCS Trade API."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from pathlib import Path
+from typing import Optional
+
+from PyQt5.QtCore import QSize, Qt, QTimer
+from PyQt5.QtGui import QColor, QFont, QIcon, QPixmap, QPainter
+from PyQt5.QtWidgets import (
+    QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout,
+    QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
+    QMainWindow, QMessageBox, QPushButton, QSizePolicy, QSpinBox, QSplitter,
+    QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+)
+
+from .. import config
+from ..bcs import BcsClient, BcsError, Candle, OrderBook, Quote
+from ..market_feed import MarketFeed
+from ..robot import ExitSignal, Side, Trade, TradeBook, TradeStatus, levels_from_percent, validate_levels
+from ..storage import Settings, TradeLog
+from ..tasks import TaskRunner
+from .connect_dialog import ConnectDialog, RiskDialog
+from ..theme import BUY, MUTED, SELL, WARN, mono_font
+from ..widgets.candles import CandlesChart
+from ..widgets.orderbook import OrderBookWidget
+from ..widgets.tape import TapeWidget
+
+WATCHLIST_COLUMNS = ["Тикер", "Бумага", "Цена", "Изм., %", "Лот"]
+ORDER_COLUMNS = ["Время", "Тикер", "Сторона", "Кол-во, шт", "Цена", "Статус", "ID заявки"]
+TRADE_COLUMNS = ["Время", "Тикер", "Сторона", "Лоты", "Вход", "Стоп", "Тейк", "Статус", "P&L ₽"]
+
+
+def _icon(letter: str, color: str) -> QIcon:
+    pixmap = QPixmap(64, 64)
+    pixmap.fill(QColor("#12151c"))
+    painter = QPainter(pixmap)
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.setBrush(QColor(color))
+    painter.setPen(Qt.NoPen)
+    painter.drawRoundedRect(6, 6, 52, 52, 14, 14)
+    painter.setPen(QColor("#0b0f14"))
+    font = QFont("DejaVu Sans", 34, QFont.Bold)
+    painter.setFont(font)
+    painter.drawText(pixmap.rect(), Qt.AlignCenter, letter)
+    painter.end()
+    return QIcon(pixmap)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, settings: Settings, log: TradeLog):
+        super().__init__()
+        self.settings = settings
+        self.log = log
+        self.client = BcsClient(client_id=str(settings.get("clientId") or config.BCS_CLIENT_ID_WRITE))
+        self.feed = MarketFeed(self.client)
+        self.runner = TaskRunner(self)
+        self.trades = TradeBook()
+        self.orders: list = []
+
+        self.current_ticker = str(settings.get("ticker") or config.DEFAULT_TICKER)
+        self.current_class = str(settings.get("classCode") or config.DEFAULT_CLASS_CODE)
+        self.current_lot = 1
+        self.current_quote: Optional[Quote] = None
+        self.last_entry_price = 0.0
+        self._watch_quotes: dict[str, Quote] = {}
+
+        self._build_menu()
+        self.setWindowTitle(f"{config.APP_NAME} — BCS Trade API")
+        icon_path = Path(__file__).resolve().parents[2] / "assets" / "icon-256.png"
+        self.setWindowIcon(QIcon(str(icon_path)) if icon_path.exists() else _icon("Б", "#3b82f6"))
+        self.setMinimumSize(1280, 820)
+        self.resize(1500, 940)
+
+        self._build_ui()
+        self._restore_state()
+        self._setup_timers()
+
+        if self.client.has_token:
+            self._set_status("Найден сохранённый токен. Проверяю подключение…")
+            QTimer.singleShot(300, lambda: self._connect_with_token(
+                self.client._refresh_token, self.client.client_id, remember=False, silent=True))
+        else:
+            self._set_status("Нет подключения к БКС — нажмите «Подключиться».")
+            self.account_button.setText("Подключиться к счёту")
+            self.account_button.setObjectName("Primary")
+            self.account_button.setStyleSheet("")
+
+    # ================================================================== МЕНЮ
+    def _build_menu(self) -> None:
+        menu = self.menuBar()
+        account_menu = menu.addMenu("Счёт")
+        connect_action = account_menu.addAction("Подключиться к счёту…")
+        connect_action.triggered.connect(self.on_account_button)
+        refresh_action = account_menu.addAction("Обновить счёт и заявки")
+        refresh_action.triggered.connect(lambda: (self.refresh_account(), self.on_refresh_orders()))
+        account_menu.addSeparator()
+        quit_action = account_menu.addAction("Выход")
+        quit_action.triggered.connect(self.close)
+
+        help_menu = menu.addMenu("Справка")
+        risks_action = help_menu.addAction("Риски и как это работает")
+        risks_action.triggered.connect(self._show_help)
+        about_action = help_menu.addAction("О программе")
+        about_action.triggered.connect(self._show_about)
+
+    def _show_help(self) -> None:
+        QMessageBox.information(
+            self, "Как это работает",
+            "<b>Подключение.</b> Токен выпускается в личном кабинете «БКС Мир инвестиций» "
+            "→ Профиль → счёт → «Токены API» → тип «для торговли и чтения».<br><br>"
+            "<b>Данные.</b> Котировки, стакан и лента сделок идут из BCS Trade API в реальном "
+            "времени (WebSocket); свечи — исторические, по выбранному таймфрейму.<br><br>"
+            "<b>Заявки.</b> «Купить»/«Продать» выставляют реальную заявку: лимитную по цене "
+            "из поля «Цена» или рыночную, если снять галочку «Лимитная заявка». "
+            "Количество — в лотах, на биржу уходит количество бумаг (лот × лотность).<br><br>"
+            "<b>Стоп-лосс и тейк-профит.</b> Цены можно задать вручную или процентами "
+            "от цены входа. Пока приложение открыто, робот следит за ценой и закрывает "
+            "позицию по рынку при достижении уровня. При закрытом приложении уровни "
+            "не работают — выставляйте стоп-заявку и в терминале БКС.<br><br>"
+            "<b>Важно.</b> Рыночная заявка исполняется по текущей цене и может проскользнуть; "
+            "проверяйте цену и объём перед подтверждением.")
+
+    def _show_about(self) -> None:
+        QMessageBox.about(
+            self, "О программе",
+            f"<b>{config.APP_NAME}</b> {config.APP_VERSION}<br>"
+            "Нативное приложение для торговли акциями MOEX через BCS Trade API.<br><br>"
+            "Qt5 + Python. Документация API: https://trade-api.bcs.ru<br>"
+            "Токен хранится локально (по желанию), не передаётся никому, кроме серверов БКС.")
+
+    # ==================================================================== UI
+    def _build_ui(self) -> None:
+        root = QWidget()
+        root.setObjectName("Root")
+        self.setCentralWidget(root)
+        outer = QVBoxLayout(root)
+        outer.setContentsMargins(14, 12, 14, 8)
+        outer.setSpacing(10)
+
+        outer.addWidget(self._build_header())
+
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.setChildrenCollapsible(False)
+        splitter.setHandleWidth(10)
+        splitter.addWidget(self._build_watch_panel())
+        splitter.addWidget(self._build_center_panel())
+        splitter.addWidget(self._build_trade_panel())
+        splitter.setStretchFactor(0, 0)
+        splitter.setStretchFactor(1, 1)
+        splitter.setStretchFactor(2, 0)
+        splitter.setSizes([360, 780, 420])
+        outer.addWidget(splitter, 1)
+
+        outer.addWidget(self._build_bottom_tabs())
+
+        self.statusBar().showMessage("Готов")
+
+    # ---- шапка -------------------------------------------------------------
+    def _build_header(self) -> QWidget:
+        card = QFrame()
+        card.setObjectName("Card")
+        layout = QHBoxLayout(card)
+        layout.setContentsMargins(16, 10, 16, 10)
+        layout.setSpacing(14)
+
+        title = QLabel("БИРЖЕВОЙ РОБОТ")
+        title.setStyleSheet("font-size:15px; font-weight:800; letter-spacing:2px;")
+        layout.addWidget(title)
+
+        self.mode_chip = QLabel("НЕТ ПОДКЛЮЧЕНИЯ")
+        self.mode_chip.setObjectName("Chip")
+        layout.addWidget(self.mode_chip)
+
+        self.account_label = QLabel("счёт не выбран")
+        self.account_label.setObjectName("Muted")
+        layout.addWidget(self.account_label)
+
+        layout.addStretch(1)
+
+        self.ws_chip = QLabel("● поток: выкл")
+        self.ws_chip.setObjectName("Chip")
+        layout.addWidget(self.ws_chip)
+
+        self.account_button = QPushButton("Подключиться к счёту")
+        self.account_button.setMinimumWidth(200)
+        self.account_button.clicked.connect(self.on_account_button)
+        layout.addWidget(self.account_button)
+
+        return card
+
+    # ---- панель акций ------------------------------------------------------
+    def _build_watch_panel(self) -> QWidget:
+        card = QFrame()
+        card.setObjectName("Card")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(12, 12, 12, 12)
+        layout.setSpacing(8)
+
+        layout.addWidget(_card_title("АКЦИИ MOEX"))
+        self.search_edit = QLineEdit()
+        self.search_edit.setPlaceholderText("Поиск тикера…")
+        self.search_edit.textChanged.connect(self._filter_watchlist)
+        layout.addWidget(self.search_edit)
+
+        self.watch_table = QTableWidget(0, len(WATCHLIST_COLUMNS))
+        self.watch_table.setHorizontalHeaderLabels(WATCHLIST_COLUMNS)
+        self.watch_table.verticalHeader().setVisible(False)
+        self.watch_table.setShowGrid(False)
+        self.watch_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.watch_table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.watch_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        header = self.watch_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.Fixed)
+        header.setSectionResizeMode(1, QHeaderView.Stretch)
+        header.setSectionResizeMode(2, QHeaderView.Fixed)
+        header.setSectionResizeMode(3, QHeaderView.Fixed)
+        header.setSectionResizeMode(4, QHeaderView.Fixed)
+        self.watch_table.setColumnWidth(0, 62)
+        self.watch_table.setColumnWidth(2, 78)
+        self.watch_table.setColumnWidth(3, 60)
+        self.watch_table.setColumnWidth(4, 36)
+        self.watch_table.verticalHeader().setDefaultSectionSize(26)
+        self.watch_table.cellClicked.connect(self._on_watch_clicked)
+        self.watch_table.setSortingEnabled(False)
+        layout.addWidget(self.watch_table, 1)
+
+        add_row = QHBoxLayout()
+        self.new_ticker_edit = QLineEdit()
+        self.new_ticker_edit.setPlaceholderText("Тикер, напр. AFLT")
+        self.new_ticker_edit.returnPressed.connect(self.on_add_ticker)
+        add_button = QPushButton("+ Добавить")
+        add_button.clicked.connect(self.on_add_ticker)
+        add_row.addWidget(self.new_ticker_edit, 1)
+        add_row.addWidget(add_button)
+        layout.addLayout(add_row)
+
+        hint = QLabel("Цена обновляется с сервера БКС. Клик по строке открывает график.")
+        hint.setObjectName("Muted")
+        hint.setWordWrap(True)
+        layout.addWidget(hint)
+
+        card.setMinimumWidth(370)
+        card.setMaximumWidth(470)
+        return card
+
+    # ---- центр: график -----------------------------------------------------
+    def _build_center_panel(self) -> QWidget:
+        card = QFrame()
+        card.setObjectName("Card")
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(14, 12, 14, 12)
+        layout.setSpacing(8)
+
+        top = QHBoxLayout()
+        self.ticker_label = QLabel(self.current_ticker)
+        self.ticker_label.setStyleSheet("font-size:22px; font-weight:800;")
+        top.addWidget(self.ticker_label)
+
+        self.instrument_label = QLabel("")
+        self.instrument_label.setObjectName("Muted")
+        self.instrument_label.setMaximumWidth(180)
+        top.addWidget(self.instrument_label)
+        top.addSpacing(10)
+
+        self.price_label = QLabel("—")
+        self.price_label.setStyleSheet("font-size:20px; font-weight:800;")
+        top.addWidget(self.price_label)
+        self.change_label = QLabel("")
+        top.addWidget(self.change_label)
+        top.addStretch(1)
+
+        self.bid_label = QLabel("бид —")
+        self.bid_label.setObjectName("Buy")
+        self.bid_label.setFont(mono_font(9))
+        self.ask_label = QLabel("аск —")
+        self.ask_label.setObjectName("Sell")
+        self.ask_label.setFont(mono_font(9))
+        top.addWidget(self.bid_label)
+        top.addWidget(self.ask_label)
+        top.addSpacing(6)
+
+        self.tf_combo = QComboBox()
+        for tf in ("M1", "M5", "M15", "M30", "H1", "H4", "D"):
+            self.tf_combo.addItem(tf)
+        self.tf_combo.setCurrentText(str(self.settings.get("timeframe") or config.DEFAULT_TIMEFRAME))
+        self.tf_combo.currentTextChanged.connect(self.on_timeframe_changed)
+        tf_label = QLabel("ТФ")
+        tf_label.setObjectName("Muted")
+        top.addWidget(tf_label)
+        self.tf_combo.setFixedWidth(70)
+        top.addWidget(self.tf_combo)
+
+        self.refresh_button = QPushButton("↻")
+        self.refresh_button.setFixedWidth(34)
+        self.refresh_button.setToolTip("Перезагрузить свечи с сервера БКС")
+        self.refresh_button.clicked.connect(self.reload_market_data)
+        top.addWidget(self.refresh_button)
+        layout.addLayout(top)
+
+        self.chart = CandlesChart()
+        self.chart.candle_hovered.connect(self._on_candle_hovered)
+        layout.addWidget(self.chart, 1)
+
+        self.ohlc_label = QLabel("Наведите курсор на свечу — увидите OHLCV.")
+        self.ohlc_label.setObjectName("Muted")
+        self.ohlc_label.setFont(mono_font(9))
+        layout.addWidget(self.ohlc_label)
+        return card
+
+    # ---- правая панель: стакан + заявка + лента ---------------------------
+    def _build_trade_panel(self) -> QWidget:
+        panel = QWidget()
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(10)
+
+        # --- стакан
+        book_card = QFrame()
+        book_card.setObjectName("Card")
+        book_layout = QVBoxLayout(book_card)
+        book_layout.setContentsMargins(10, 10, 10, 10)
+        book_layout.setSpacing(6)
+        book_layout.addWidget(_card_title("СТАКАН"))
+        self.book_widget = OrderBookWidget()
+        self.book_widget.price_clicked = self._on_book_price_clicked
+        book_layout.addWidget(self.book_widget, 1)
+        layout.addWidget(book_card, 5)
+
+        # --- лента обезличенных сделок (рядом со стаканом)
+        tape_card = QFrame()
+        tape_card.setObjectName("Card")
+        tape_layout = QVBoxLayout(tape_card)
+        tape_layout.setContentsMargins(8, 8, 8, 8)
+        tape_layout.setSpacing(6)
+        tape_layout.addWidget(_card_title("ЛЕНТА СДЕЛОК"))
+        self.tape_widget = TapeWidget()
+        tape_layout.addWidget(self.tape_widget, 1)
+        layout.addWidget(tape_card, 5)
+
+        # --- заявка
+        order_card = QFrame()
+        order_card.setObjectName("Card")
+        order_layout = QVBoxLayout(order_card)
+        order_layout.setContentsMargins(12, 10, 12, 12)
+        order_layout.setSpacing(8)
+        order_layout.addWidget(_card_title("ЗАЯВКА"))
+
+        grid = QGridLayout()
+        grid.setHorizontalSpacing(8)
+        grid.setVerticalSpacing(8)
+
+        grid.addWidget(QLabel("Лотов"), 0, 0)
+        self.lots_spin = QSpinBox()
+        self.lots_spin.setRange(1, 100000)
+        self.lots_spin.setValue(int(self.settings.get("lots") or 1))
+        self.lots_spin.valueChanged.connect(self._recalc_order)
+        grid.addWidget(self.lots_spin, 0, 1)
+
+        grid.addWidget(QLabel("Цена"), 0, 2)
+        self.price_spin = QDoubleSpinBox()
+        self.price_spin.setDecimals(4)
+        self.price_spin.setRange(0.0, 1_000_000.0)
+        self.price_spin.setSingleStep(0.01)
+        self.price_spin.valueChanged.connect(self._recalc_order)
+        grid.addWidget(self.price_spin, 0, 3)
+
+        grid.addWidget(QLabel("Стоп-лосс"), 1, 0)
+        self.stop_spin = QDoubleSpinBox()
+        self.stop_spin.setDecimals(4)
+        self.stop_spin.setRange(0.0, 1_000_000.0)
+        self.stop_spin.setSingleStep(0.01)
+        self.stop_spin.setToolTip("Цена стоп-лосса. Робот закроет позицию при её достижении.")
+        self.stop_spin.valueChanged.connect(self._recalc_order)
+        grid.addWidget(self.stop_spin, 1, 1)
+
+        grid.addWidget(QLabel("Тейк-профит"), 1, 2)
+        self.take_spin = QDoubleSpinBox()
+        self.take_spin.setDecimals(4)
+        self.take_spin.setRange(0.0, 1_000_000.0)
+        self.take_spin.setSingleStep(0.01)
+        self.take_spin.setToolTip("Цена тейк-профита. Робот закроет позицию с прибылью при её достижении.")
+        self.take_spin.valueChanged.connect(self._recalc_order)
+        grid.addWidget(self.take_spin, 1, 3)
+
+        grid.addWidget(QLabel("Риск, %"), 2, 0)
+        self.stop_pct_spin = QDoubleSpinBox()
+        self.stop_pct_spin.setDecimals(2)
+        self.stop_pct_spin.setRange(0.0, 90.0)
+        self.stop_pct_spin.setValue(1.0)
+        self.stop_pct_spin.setToolTip("Стоп-лосс в процентах от цены входа")
+        self.stop_pct_spin.valueChanged.connect(self._apply_pct_levels)
+        grid.addWidget(self.stop_pct_spin, 2, 1)
+
+        grid.addWidget(QLabel("Прибыль, %"), 2, 2)
+        self.take_pct_spin = QDoubleSpinBox()
+        self.take_pct_spin.setDecimals(2)
+        self.take_pct_spin.setRange(0.0, 200.0)
+        self.take_pct_spin.setValue(2.0)
+        self.take_pct_spin.setToolTip("Тейк-профит в процентах от цены входа")
+        self.take_pct_spin.valueChanged.connect(self._apply_pct_levels)
+        grid.addWidget(self.take_pct_spin, 2, 3)
+        order_layout.addLayout(grid)
+
+        self.limit_radio = QCheckBox("Лимитная заявка (снять — рыночная)")
+        self.limit_radio.setChecked(True)
+        self.limit_radio.toggled.connect(self._update_order_type_state)
+        order_layout.addWidget(self.limit_radio)
+        self.auto_exit_check = QCheckBox("Робот закрывает по SL / TP")
+        self.auto_exit_check.setChecked(True)
+        self.auto_exit_check.setToolTip(
+            "Пока приложение открыто, робот следит за ценой и закрывает позицию по рынку "
+            "при достижении стоп-лосса или тейк-профита.")
+        order_layout.addWidget(self.auto_exit_check)
+
+        self.order_summary = QLabel("")
+        self.order_summary.setObjectName("Muted")
+        self.order_summary.setWordWrap(True)
+        self.order_summary.setFont(mono_font(9))
+        order_layout.addWidget(self.order_summary)
+
+        buy_sell = QHBoxLayout()
+        buy_sell.setSpacing(10)
+        self.buy_button = QPushButton("КУПИТЬ")
+        self.buy_button.setObjectName("BuyButton")
+        self.buy_button.setMinimumHeight(44)
+        self.buy_button.setFont(QFont("DejaVu Sans", 12, QFont.Bold))
+        self.buy_button.clicked.connect(lambda: self.on_submit(Side.BUY))
+        self.sell_button = QPushButton("ПРОДАТЬ")
+        self.sell_button.setObjectName("SellButton")
+        self.sell_button.setMinimumHeight(44)
+        self.sell_button.setFont(QFont("DejaVu Sans", 12, QFont.Bold))
+        self.sell_button.clicked.connect(lambda: self.on_submit(Side.SELL))
+        buy_sell.addWidget(self.buy_button)
+        buy_sell.addWidget(self.sell_button)
+        order_layout.addLayout(buy_sell)
+        layout.addWidget(order_card, 4)
+
+        panel.setMinimumWidth(400)
+        panel.setMaximumWidth(520)
+        return panel
+
+    # ---- нижние вкладки ----------------------------------------------------
+    def _build_bottom_tabs(self) -> QWidget:
+        self.tabs = QTabWidget()
+        self.tabs.setMaximumHeight(260)
+
+        orders_page = QWidget()
+        orders_layout = QVBoxLayout(orders_page)
+        orders_layout.setContentsMargins(0, 6, 0, 0)
+        self.orders_table = QTableWidget(0, len(ORDER_COLUMNS))
+        self.orders_table.setHorizontalHeaderLabels(ORDER_COLUMNS)
+        self.orders_table.verticalHeader().setVisible(False)
+        self.orders_table.setShowGrid(False)
+        self.orders_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.orders_table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        header = self.orders_table.horizontalHeader()
+        header.setSectionResizeMode(5, QHeaderView.Stretch)
+        for column in (0, 1, 2, 3, 4, 6):
+            header.setSectionResizeMode(column, QHeaderView.Interactive)
+        for column, width in ((0, 90), (1, 70), (2, 90), (3, 90), (4, 100), (6, 300)):
+            self.orders_table.setColumnWidth(column, width)
+        orders_layout.addWidget(self.orders_table, 1)
+        buttons = QHBoxLayout()
+        refresh_orders = QPushButton("Обновить список")
+        refresh_orders.clicked.connect(self.on_refresh_orders)
+        cancel_selected = QPushButton("Отменить выбранную")
+        cancel_selected.clicked.connect(self.on_cancel_selected_order)
+        buttons.addWidget(refresh_orders)
+        buttons.addWidget(cancel_selected)
+        buttons.addStretch(1)
+        orders_layout.addLayout(buttons)
+        self.tabs.addTab(orders_page, "Заявки")
+
+        trades_page = QWidget()
+        trades_layout = QVBoxLayout(trades_page)
+        trades_layout.setContentsMargins(0, 6, 0, 0)
+        self.trades_table = QTableWidget(0, len(TRADE_COLUMNS))
+        self.trades_table.setHorizontalHeaderLabels(TRADE_COLUMNS)
+        self.trades_table.verticalHeader().setVisible(False)
+        self.trades_table.setShowGrid(False)
+        self.trades_table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        trades_header = self.trades_table.horizontalHeader()
+        trades_header.setSectionResizeMode(7, QHeaderView.Stretch)
+        for column in (0, 1, 2, 3, 4, 5, 6, 8):
+            trades_header.setSectionResizeMode(column, QHeaderView.Interactive)
+        for column, width in ((0, 120), (1, 70), (2, 90), (3, 60), (4, 90), (5, 90), (6, 90), (8, 100)):
+            self.trades_table.setColumnWidth(column, width)
+        trades_layout.addWidget(self.trades_table, 1)
+        trades_buttons = QHBoxLayout()
+        close_now = QPushButton("Закрыть выбранную по рынку")
+        close_now.clicked.connect(self.on_close_selected_trade)
+        self.stats_label = QLabel("")
+        self.stats_label.setObjectName("Muted")
+        trades_buttons.addWidget(close_now)
+        trades_buttons.addStretch(1)
+        trades_buttons.addWidget(self.stats_label)
+        trades_layout.addLayout(trades_buttons)
+        self.tabs.addTab(trades_page, "Позиции робота")
+
+        return self.tabs
+
+    # --------------------------------------------------------------- сост. UI
+    def _restore_state(self) -> None:
+        geometry = self.settings.get("windowGeometry", "")
+        if geometry:
+            try:
+                from PyQt5.QtCore import QByteArray
+                self.restoreGeometry(QByteArray.fromBase64(geometry.encode("ascii")))
+            except Exception:
+                pass
+        self._rebuild_watchlist()
+        self._update_order_type_state()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        try:
+            self.settings.set("windowGeometry",
+                              bytes(self.saveGeometry().toBase64()).decode("ascii"))
+            self.settings.set("ticker", self.current_ticker)
+            self.settings.set("classCode", self.current_class)
+            self.settings.set("timeframe", self.tf_combo.currentText())
+            self.settings.set("lots", self.lots_spin.value())
+            if not self.settings.get("rememberToken", False):
+                self.settings.clear_token()
+            self.settings.save()
+        except Exception:
+            pass
+        self.feed.stop()
+        self.log.close()
+        super().closeEvent(event)
+
+    def _setup_timers(self) -> None:
+        self.feed_timer = QTimer(self)
+        self.feed_timer.setInterval(250)
+        self.feed_timer.timeout.connect(self._poll_feed)
+        self.feed_timer.start()
+
+        self.watch_timer = QTimer(self)
+        self.watch_timer.setInterval(int(self.settings.get("autoRefreshSec", 8) or 8) * 1000)
+        self.watch_timer.timeout.connect(self.refresh_watch_quotes)
+        self.watch_timer.start()
+
+        self.account_timer = QTimer(self)
+        self.account_timer.setInterval(20000)
+        self.account_timer.timeout.connect(self.refresh_account)
+        self.account_timer.start()
+
+    # ---------------------------------------------------------------- статус
+    def _set_status(self, text: str) -> None:
+        self.statusBar().showMessage(text)
+        self.setWindowTitle(f"{config.APP_NAME} — {self.current_ticker} — {text}"[:160])
+
+    def _update_mode_chip(self) -> None:
+        if self.client.has_token:
+            if self.client.client_id == config.BCS_CLIENT_ID_WRITE:
+                self.mode_chip.setText("РЕАЛЬНЫЙ СЧЁТ · ТОРГОВЛЯ")
+                self.mode_chip.setStyleSheet(
+                    f"color:{BUY}; border:1px solid {BUY}; border-radius:10px; padding:2px 10px;")
+            else:
+                self.mode_chip.setText("ТОЛЬКО ЧТЕНИЕ")
+                self.mode_chip.setStyleSheet(
+                    f"color:{WARN}; border:1px solid {WARN}; border-radius:10px; padding:2px 10px;")
+        else:
+            self.mode_chip.setText("НЕТ ПОДКЛЮЧЕНИЯ")
+            self.mode_chip.setStyleSheet("")
+
+    # ------------------------------------------------------------ подключение
+    def on_account_button(self) -> None:
+        if self.client.has_token:
+            answer = QMessageBox.question(
+                self, "Счёт БКС",
+                "Вы уже подключены.\n\nОтключиться и ввести другой токен?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
+            self.feed.stop()
+            self.client.set_refresh_token("", self.client.client_id)
+            self.settings.clear_token()
+            self._update_mode_chip()
+            self.account_label.setText("счёт не выбран")
+        self._open_connect_dialog()
+
+    def _open_connect_dialog(self) -> None:
+        risk = RiskDialog(self)
+        if risk.exec_() != RiskDialog.Accepted:
+            self._set_status("Подключение отменено. Работа без счёта невозможна.")
+            return
+        dialog = ConnectDialog(self.settings, self, test_func=self._test_token)
+        if dialog.exec_() != ConnectDialog.Accepted:
+            self._set_status("Подключение отменено.")
+            return
+        token, scope, remember = dialog.values()
+        self._connect_with_token(token, scope, remember)
+
+    def _test_token(self, token: str, scope: str) -> str:
+        """Проверка токена до закрытия диалога (в UI-потоке: короткий запрос)."""
+        probe = BcsClient(token, scope)
+        info = probe.check_connection()
+        accounts = info.get("accounts") or []
+        text = "Токен принят БКС. Доступ: " + ("торговля и чтение" if scope == config.BCS_CLIENT_ID_WRITE else "только чтение")
+        if accounts:
+            text += f"\nСчёт: {', '.join(accounts)}"
+        return text
+
+    def _connect_with_token(self, token: str, scope: str, remember: bool, silent: bool = False) -> None:
+        if not token:
+            return
+        self._set_status("Подключаюсь к счёту БКС…")
+        self.client.set_refresh_token(token, scope)
+
+        def done(info: dict) -> None:
+            accounts = info.get("accounts") or []
+            self.account_label.setText("счёт: " + (", ".join(accounts) if accounts else "подключён"))
+            self._update_mode_chip()
+            self.account_button.setText("Счёт подключён ✓")
+            self.account_button.setObjectName("")
+            self.account_button.setStyleSheet(
+                f"QPushButton{{background:#16241d; border:1px solid {BUY}; "
+                f"color:{BUY}; border-radius:6px; padding:7px 14px; font-weight:600;}}")
+            if remember:
+                self.settings.set("rememberToken", True)
+                self.settings.store_token(token)
+            else:
+                self.settings.set("rememberToken", False)
+                self.settings.store_token("")
+            self.settings.set("clientId", scope)
+            self.settings.save()
+            self.log.log("connect", detail=f"scope={scope}")
+            self.watch_timer.setInterval(int(self.settings.get("autoRefreshSec", 8) or 8) * 1000)
+            self._set_status("Подключено. Проверьте реальные данные и выставляйте заявки.")
+            self.reload_market_data()
+            self.refresh_watch_quotes()
+            self.refresh_account()
+            self.on_refresh_orders()
+
+        def failed(error: str) -> None:
+            if not silent:
+                QMessageBox.critical(self, "Ошибка подключения", error)
+            self._set_status("Не подключено: " + error)
+            self.client.set_refresh_token("", self.client.client_id)
+            self._update_mode_chip()
+
+        self.runner.run("connect", lambda: self.client.check_connection(), on_done=done, on_error=failed)
+
+    # ------------------------------------------------------- данные рынка
+    def reload_market_data(self) -> None:
+        ticker, klass = self.current_ticker, self.current_class
+        frame = self.tf_combo.currentText()
+        self._set_status(f"Загрузка {ticker} {frame}…")
+
+        def done(result) -> None:
+            candles, instrument = result
+            self.chart.set_candles(candles, frame)
+            name = str(instrument.get("name") or instrument.get("shortName") or "")
+            lot_size = int(instrument.get("lotSize") or 1)
+            if not name:
+                self.instrument_label.setText(f"лот {lot_size}")
+            self.current_lot = lot_size
+            self.instrument_label.setText(name)
+            self._update_row_lot(ticker, lot_size)
+            if candles:
+                self.last_candle_price = candles[-1].close
+            self._update_levels()
+            self._recalc_order()
+            self._set_status(f"Загружено {len(candles)} свечей {ticker} · {frame}")
+            self.feed.start(ticker, klass)
+
+        def load():
+            candles = self.client.candles(ticker, klass, frame, bars=320)
+            try:
+                instrument = self.client.instrument(ticker, klass)
+            except BcsError:
+                instrument = {}
+            return candles, instrument
+
+        def failed(error: str) -> None:
+            self._set_status("Ошибка свечей: " + error)
+
+        self.runner.run("candles", load, on_done=done, on_error=failed)
+
+    def on_timeframe_changed(self, frame: str) -> None:
+        self.settings.set("timeframe", frame)
+        if self.client.has_token:
+            self.reload_market_data()
+
+    def refresh_watch_quotes(self) -> None:
+        rows = self.settings.watchlist
+        if not rows or not self.client.has_token:
+            return
+        instruments = [(r["ticker"], r["classCode"]) for r in rows]
+        ticker, klass = self.current_ticker, self.current_class
+
+        def load():
+            quotes = self.client.quotes(instruments)
+            try:
+                quote = self.client.quotes([(ticker, klass)])
+            except BcsError:
+                quote = {}
+            return quotes, quote
+
+        def done(result) -> None:
+            quotes, current = result
+            self._watch_quotes.update(quotes)
+            self._fill_watch_prices()
+            if current.get(ticker.upper()):
+                self._apply_quote(current[ticker.upper()])
+
+        self.runner.run("watch_quotes", load, on_done=done,
+                        on_error=lambda e: self._set_status("Котировки: " + e))
+
+    def _apply_quote(self, quote: Quote) -> None:
+        self.current_quote = quote
+        self.price_label.setText(_fmt_price(quote.last or quote.mid))
+        color = BUY if quote.change >= 0 else SELL
+        self.price_label.setStyleSheet(f"font-size:22px; font-weight:800; color:{color};")
+        self.change_label.setText(f"{quote.change:+.2f} ({quote.change_rate:+.2f}%)")
+        self.change_label.setStyleSheet(f"color:{color};")
+        self.bid_label.setText("бид " + _fmt_price(quote.bid))
+        self.ask_label.setText("аск " + _fmt_price(quote.ask))
+        if self.price_spin.value() == 0 and quote.mid:
+            self.price_spin.setValue(round(quote.mid, 4))
+            self._apply_pct_levels()
+        self._update_levels()
+
+    def _poll_feed(self) -> None:
+        snapshot = self.feed.snapshot()
+        if snapshot.quote:
+            self._apply_quote(snapshot.quote)
+        if snapshot.book is not None:
+            self.book_widget.set_book(snapshot.book)
+        if snapshot.trades:
+            self.tape_widget.set_trades(snapshot.trades)
+        if snapshot.connected:
+            self.ws_chip.setText("● поток: онлайн")
+            self.ws_chip.setStyleSheet(f"color:{BUY}; border:1px solid {BUY}; border-radius:10px; padding:2px 10px;")
+        else:
+            self.ws_chip.setText("● поток: выкл")
+            self.ws_chip.setStyleSheet("")
+        self._check_robot_exits(snapshot.quote)
+
+    def _on_candle_hovered(self, candle: Optional[Candle]) -> None:
+        if candle is None:
+            self.ohlc_label.setText("Наведите курсор на свечу — увидите OHLCV.")
+            return
+        self.ohlc_label.setText(
+            f"{candle.time:%d.%m %H:%M}   O {_fmt_price(candle.open)}  H {_fmt_price(candle.high)}  "
+            f"L {_fmt_price(candle.low)}  C {_fmt_price(candle.close)}  V {candle.volume:,.0f}".replace(",", " ")
+        )
+
+    # ------------------------------------------------------------- акции
+    def _rebuild_watchlist(self) -> None:
+        rows = self.settings.watchlist
+        self.watch_table.setRowCount(len(rows))
+        for row, item in enumerate(rows):
+            ticker_item = QTableWidgetItem(item["ticker"])
+            ticker_item.setFont(QFont("DejaVu Sans", 10, QFont.Bold))
+            name_item = QTableWidgetItem(item.get("name") or "")
+            price_item = QTableWidgetItem("—")
+            price_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            change_item = QTableWidgetItem("—")
+            change_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            lot_item = QTableWidgetItem(str(item.get("lotSize") or 1))
+            lot_item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            for col, widget_item in enumerate((ticker_item, name_item, price_item, change_item, lot_item)):
+                self.watch_table.setItem(row, col, widget_item)
+        self._fill_watch_prices()
+        self._highlight_current_row()
+
+    def _fill_watch_prices(self) -> None:
+        for row in range(self.watch_table.rowCount()):
+            ticker_item = self.watch_table.item(row, 0)
+            if ticker_item is None:
+                continue
+            quote = self._watch_quotes.get(ticker_item.text().upper())
+            if quote is None:
+                continue
+            price_item = self.watch_table.item(row, 2)
+            change_item = self.watch_table.item(row, 3)
+            color = QColor(BUY if quote.change >= 0 else SELL)
+            price_item.setText(_fmt_price(quote.last or quote.mid))
+            price_item.setForeground(color)
+            change_item.setText(f"{quote.change_rate:+.2f}%")
+            change_item.setForeground(color)
+
+    def _update_row_lot(self, ticker: str, lot_size: int) -> None:
+        for row in range(self.watch_table.rowCount()):
+            item = self.watch_table.item(row, 0)
+            if item and item.text().upper() == ticker.upper():
+                lot_item = self.watch_table.item(row, 4)
+                if lot_item:
+                    lot_item.setText(str(lot_size))
+
+    def _highlight_current_row(self) -> None:
+        for row in range(self.watch_table.rowCount()):
+            item = self.watch_table.item(row, 0)
+            if item and item.text().upper() == self.current_ticker.upper():
+                self.watch_table.selectRow(row)
+                return
+
+    def _filter_watchlist(self, text: str) -> None:
+        needle = text.strip().upper()
+        for row in range(self.watch_table.rowCount()):
+            item = self.watch_table.item(row, 0)
+            name_item = self.watch_table.item(row, 1)
+            haystack = (item.text() if item else "") + " " + (name_item.text() if name_item else "")
+            self.watch_table.setRowHidden(row, bool(needle) and needle not in haystack.upper())
+
+    def _on_watch_clicked(self, row: int, _column: int) -> None:
+        item = self.watch_table.item(row, 0)
+        if not item:
+            return
+        ticker = item.text().upper()
+        if ticker == self.current_ticker:
+            return
+        for entry in self.settings.watchlist:
+            if entry["ticker"] == ticker:
+                self.current_class = entry["classCode"]
+                self.current_lot = int(entry.get("lotSize") or 1)
+                break
+        self.current_ticker = ticker
+        self.settings.set("ticker", ticker)
+        self.settings.set("classCode", self.current_class)
+        self.ticker_label.setText(ticker)
+        self.price_label.setText("—")
+        self.change_label.setText("")
+        self.current_quote = None
+        self.price_spin.setValue(0)
+        self.stop_spin.setValue(0)
+        self.take_spin.setValue(0)
+        self.book_widget.set_book(None)
+        self.tape_widget.set_trades([])
+        self.chart.set_candles([], self.tf_combo.currentText())
+        self._highlight_current_row()
+        if self.client.has_token:
+            self.reload_market_data()
+
+    def on_add_ticker(self) -> None:
+        ticker = self.new_ticker_edit.text().strip().upper()
+        if not ticker:
+            return
+        if not ticker.replace("-", "").isalnum() or len(ticker) > 12:
+            QMessageBox.warning(self, "Тикер", "Тикер должен состоять из латинских букв и цифр.")
+            return
+        self.settings.add_to_watchlist({"ticker": ticker, "classCode": config.DEFAULT_CLASS_CODE,
+                                        "name": "", "lotSize": 1})
+        self.new_ticker_edit.clear()
+        self._rebuild_watchlist()
+        if self.client.has_token:
+            self._load_instrument_info(ticker)
+
+    def _load_instrument_info(self, ticker: str) -> None:
+        def done(item: dict) -> None:
+            name = str(item.get("name") or item.get("shortName") or "")
+            lot = int(item.get("lotSize") or 1)
+            rows = self.settings.watchlist
+            for row in rows:
+                if row["ticker"] == ticker:
+                    row["name"] = name or row.get("name", "")
+                    row["lotSize"] = lot
+            self.settings.set_watchlist(rows)
+            self._rebuild_watchlist()
+            self.refresh_watch_quotes()
+
+        self.runner.run("instrument", lambda: self.client.instrument(ticker, config.DEFAULT_CLASS_CODE),
+                        on_done=done,
+                        on_error=lambda e: self._set_status(f"{ticker}: {e}"))
+
+    # ------------------------------------------------------------- заявка
+    def _order_side_price(self, side: Side) -> float:
+        quote = self.current_quote
+        if not self.limit_radio.isChecked():
+            return self.price_spin.value()
+        if self.price_spin.value() > 0:
+            return self.price_spin.value()
+        if quote:
+            return quote.ask if side is Side.BUY else quote.bid
+        return 0.0
+
+    def _update_order_type_state(self) -> None:
+        self.price_spin.setEnabled(self.limit_radio.isChecked())
+        self._recalc_order()
+
+    def _apply_pct_levels(self) -> None:
+        side = Side.BUY
+        entry = self.price_spin.value() or self._order_side_price(Side.BUY)
+        if entry <= 0:
+            return
+        stop, take = levels_from_percent(side, entry, self.stop_pct_spin.value(),
+                                         self.take_pct_spin.value())
+        if stop:
+            self.stop_spin.setValue(round(stop, 4))
+        if take:
+            self.take_spin.setValue(round(take, 4))
+        self._update_levels()
+        self._recalc_order()
+
+    def _update_levels(self) -> None:
+        from ..widgets.candles import PriceLevels as ChartLevels
+        self.chart.set_levels(ChartLevels(
+            entry=self.price_spin.value() or None,
+            stop=self.stop_spin.value() or None,
+            take=self.take_spin.value() or None,
+        ))
+
+    def _on_book_price_clicked(self, price: float) -> None:
+        self.price_spin.setValue(round(price, 4))
+        self._apply_pct_levels()
+        self._update_levels()
+
+    def _recalc_order(self) -> None:
+        lots = self.lots_spin.value()
+        price = self.price_spin.value() or (self.current_quote.mid if self.current_quote else 0.0)
+        lot_size = max(self.current_lot, 1)
+        quantity = lots * lot_size
+        cost = price * quantity
+        stop = self.stop_spin.value()
+        take = self.take_spin.value()
+        risk = abs(price - stop) * quantity if stop and price else 0.0
+        reward = abs(take - price) * quantity if take and price else 0.0
+        parts = [
+            f"{lots} лот × {lot_size} = {quantity} шт",
+            f"цена {_fmt_price(price) if price else '—'}",
+            f"сумма {_fmt_money(cost)}",
+        ]
+        if risk:
+            parts.append(f"риск {_fmt_money(risk)}")
+        if reward:
+            parts.append(f"потенциал {_fmt_money(reward)}")
+        if risk and reward:
+            parts.append(f"R:R {reward / risk:.1f}")
+        self.order_summary.setText("  ·  ".join(parts))
+        self._update_levels()
+
+    def on_submit(self, side: Side) -> None:
+        if not self.client.has_token:
+            QMessageBox.information(self, "Нет подключения",
+                                     "Сначала подключитесь к реальному счёту БКС.")
+            return
+        if self.client.client_id != config.BCS_CLIENT_ID_WRITE:
+            QMessageBox.warning(self, "Только чтение",
+                                "Токен выпущен с правом «только чтение» — торговля недоступна.\n"
+                                "Подключитесь с токеном «для торговли и чтения».")
+            return
+        lots = self.lots_spin.value()
+        lot_size = max(self.current_lot, 1)
+        quantity = lots * lot_size
+        limit = self.limit_radio.isChecked()
+        price = self.price_spin.value()
+        if limit and price <= 0:
+            price = self._order_side_price(side)
+        if not limit:
+            price = self.current_quote.mid if self.current_quote else (self.chart.candles[-1].close if self.chart.candles else 0.0)
+        if limit and price <= 0:
+            QMessageBox.warning(self, "Цена", "Укажите цену лимитной заявки или выберите рыночную.")
+            return
+        stop = self.stop_spin.value() or None
+        take = self.take_spin.value() or None
+        if stop or take:
+            ok, _message = validate_levels(side, price, stop, take)
+            if not ok:
+                # Уровни остались от противоположной стороны — пересчитываем по процентам
+                stop, take = levels_from_percent(side, price, self.stop_pct_spin.value(),
+                                                 self.take_pct_spin.value())
+                if stop:
+                    self.stop_spin.setValue(round(stop, 4))
+                if take:
+                    self.take_spin.setValue(round(take, 4))
+                ok, message = validate_levels(side, price, stop, take)
+                if not ok:
+                    QMessageBox.warning(self, "Стоп-лосс / тейк-профит", message)
+                    return
+        if quantity <= 0:
+            QMessageBox.warning(self, "Количество", "Количество должно быть больше нуля.")
+            return
+        cost = price * quantity
+        summary = (
+            f"<b>{side.title.upper()}</b> {self.current_ticker} ({self.current_class})<br>"
+            f"{lots} лот × {lot_size} = <b>{quantity} шт</b><br>"
+            f"Тип: {'лимитная по ' + _fmt_price(price) if limit else 'рыночная'}<br>"
+            f"Сумма: <b>{_fmt_money(cost)} ₽</b>"
+        )
+        if stop:
+            summary += f"<br>Стоп-лосс: {_fmt_price(stop)} ({_fmt_money(abs(price - stop) * quantity)} ₽ риска)"
+        if take:
+            summary += f"<br>Тейк-профит: {_fmt_price(take)}"
+        if self.settings.get("confirmOrders", True):
+            answer = QMessageBox.question(
+                self, "Подтверждение заявки",
+                summary + "<br><br>Выставить заявку на реальном счёте?",
+                QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+            )
+            if answer != QMessageBox.Yes:
+                return
+        self._submit_order(side=side, limit=limit, price=price, quantity=quantity,
+                           lots=lots, lot_size=lot_size, stop=stop, take=take)
+
+    def _submit_order(self, *, side: Side, limit: bool, price: float, quantity: int,
+                      lots: int, lot_size: int, stop: Optional[float],
+                      take: Optional[float]) -> None:
+        ticker, klass = self.current_ticker, self.current_class
+        self.buy_button.setEnabled(False)
+        self.sell_button.setEnabled(False)
+        self._set_status(f"Отправка заявки {side.title.lower()} {ticker}…")
+        order_type = 2 if limit else 1
+
+        def send():
+            return self.client.place_order(
+                ticker=ticker, class_code=klass, side=int(side.bcs_code),
+                order_type=order_type, quantity=quantity,
+                price=price if limit else None, sync=True,
+            )
+
+        def done(report) -> None:
+            self.buy_button.setEnabled(True)
+            self.sell_button.setEnabled(True)
+            fill_price = report.average_price or (report.price if limit else price)
+            status_text = _status_text(report.status)
+            trade = Trade(
+                ticker=ticker, class_code=klass, side=side, lots=lots, lot_size=lot_size,
+                entry_price=fill_price or price, stop_price=stop, take_price=take,
+                client_order_id=report.client_order_id,
+                status=TradeStatus.ACTIVE if report.filled_quantity or order_type == 1 else TradeStatus.NEW,
+                message=status_text,
+            )
+            if not report.filled_quantity and order_type == 2:
+                trade.status = TradeStatus.NEW
+            self.trades.add(trade)
+            self.log.log("order", ticker=ticker, side=side.title, quantity=quantity,
+                         price=price, detail=f"{status_text}; stop={stop}; take={take}",
+                         payload=report.raw)
+            self._refresh_trades_table()
+            self.account_label.setText(self.account_label.text())
+            self._set_status(f"Заявка {side.title.lower()} {ticker}: {status_text}")
+            self.on_refresh_orders()
+            self.refresh_account()
+            if stop or take:
+                QMessageBox.information(
+                    self, "Заявка выставлена",
+                    f"{side.title} {ticker}: {status_text}.\n\n"
+                    "Стоп-лосс и тейк-профит взяты под контроль роботом, пока приложение открыто.")
+
+        def failed(error: str) -> None:
+            self.buy_button.setEnabled(True)
+            self.sell_button.setEnabled(True)
+            self.log.log("order_error", ticker=ticker, side=side.title, quantity=quantity,
+                         price=price, detail=error)
+            self._set_status("Заявка не выставлена: " + error)
+            QMessageBox.critical(self, "Заявка не выставлена", error)
+
+        self.runner.run("order", send, on_done=done, on_error=failed)
+
+    # --------------------------------------------------------- робот SL/TP
+    def _check_robot_exits(self, quote: Optional[Quote]) -> None:
+        if not quote or not self.auto_exit_check.isChecked():
+            return
+        price = quote.last or quote.mid
+        if not price:
+            return
+        for signal in self.trades.check_exits(price, self.current_ticker):
+            self._close_trade(signal, market=True)
+
+    def _close_trade(self, signal: ExitSignal, market: bool = True) -> None:
+        trade = signal.trade
+        if trade.status is not TradeStatus.ACTIVE:
+            return
+        # Защита от повторных срабатываний: помечаем сразу
+        trade.status = TradeStatus.CLOSED
+        trade.exit_reason = signal.reason
+        self._set_status(f"Робот закрывает {trade.ticker} по {signal.reason}…")
+
+        def send():
+            return self.client.place_order(
+                ticker=trade.ticker, class_code=trade.class_code,
+                side=int(trade.side.opposite.bcs_code), order_type=1,
+                quantity=trade.quantity, sync=True,
+            )
+
+        def done(report) -> None:
+            trade.exit_price = report.average_price or signal.price or (self.current_quote.mid if self.current_quote else None)
+            self._refresh_trades_table()
+            self.log.log("robot_exit", ticker=trade.ticker, side=trade.side.opposite.title,
+                         quantity=trade.quantity, price=trade.exit_price or 0.0,
+                         detail=signal.reason, payload=report.raw)
+            pnl = trade.pnl
+            QMessageBox.information(
+                self, "Позиция закрыта роботом",
+                f"{trade.ticker}: сработал {signal.reason}.\n"
+                f"Выход по {_fmt_price(trade.exit_price or 0)}.\n"
+                f"Результат: {_fmt_money(pnl or 0)} ₽")
+            self._refresh_trades_table()
+            self.on_refresh_orders()
+
+        def failed(error: str) -> None:
+            trade.status = TradeStatus.ACTIVE
+            self.log.log("robot_exit_error", ticker=trade.ticker, side=trade.side.opposite.title,
+                         quantity=trade.quantity, detail=error)
+            QMessageBox.critical(self, "Не удалось закрыть позицию",
+                                 f"{trade.ticker}: {error}\n\nЗакройте позицию вручную.")
+
+        self.runner.run("robot_exit", send, on_done=done, on_error=failed)
+
+    def on_close_selected_trade(self) -> None:
+        row = self.trades_table.currentRow()
+        if row < 0:
+            QMessageBox.information(self, "Позиции", "Выберите позицию в таблице.")
+            return
+        item = self.trades_table.item(row, len(TRADE_COLUMNS) - 1)
+        trade = self.trades.find(item.data(Qt.UserRole) or "") if item else None
+        if trade is None:
+            return
+        if trade.status is not TradeStatus.ACTIVE:
+            QMessageBox.information(self, "Позиции", "Эта позиция уже закрыта или не исполнена.")
+            return
+        answer = QMessageBox.question(
+            self, "Закрытие позиции",
+            f"Закрыть {trade.ticker} ({trade.lots} лот) по рынку?",
+            QMessageBox.Yes | QMessageBox.No, QMessageBox.No,
+        )
+        if answer != QMessageBox.Yes:
+            return
+        self._close_trade(ExitSignal(trade, "ручное закрытие", trade.entry_price), market=True)
+
+    # ------------------------------------------------------------ заявки БКС
+    def on_refresh_orders(self) -> None:
+        if not self.client.has_token:
+            return
+
+        def done(orders) -> None:
+            self.orders = orders
+            self.orders_table.setRowCount(len(orders))
+            for row, order in enumerate(orders):
+                created = str(order.raw.get("createdAt") or "")
+                created = created[:19].replace("T", " ")[11:] if "T" in created else created
+                values = [
+                    created,
+                    order.ticker,
+                    "Покупка" if str(order.side) == "1" else "Продажа",
+                    str(order.order_quantity),
+                    _fmt_price(order.average_price or order.price),
+                    _status_text(order.status),
+                    order.client_order_id,
+                ]
+                for col, value in enumerate(values):
+                    item = QTableWidgetItem(value)
+                    item.setData(Qt.UserRole, order.client_order_id)
+                    if col == 5:
+                        item.setForeground(QColor(BUY if order.is_active else MUTED))
+                    self.orders_table.setItem(row, col, item)
+            self._sync_trades_with_orders(orders)
+            self._refresh_trades_table()
+
+        self.runner.run("orders", self.client.orders, on_done=done,
+                        on_error=lambda e: self._set_status("Заявки: " + e))
+
+    def _sync_trades_with_orders(self, orders: list) -> None:
+        """Перевести заявки робота в «в работе», когда БКС их исполнил."""
+        by_id = {o.client_order_id: o for o in orders if o.client_order_id}
+        changed = False
+        for trade in self.trades.trades:
+            order = by_id.get(trade.client_order_id)
+            if order is None:
+                continue
+            filled = order.filled_quantity or 0
+            if trade.status is TradeStatus.NEW and filled > 0:
+                trade.status = TradeStatus.ACTIVE
+                trade.entry_price = order.average_price or trade.entry_price
+                trade.message = _status_text(order.status)
+                changed = True
+                self.log.log("fill", ticker=trade.ticker, side=trade.side.title,
+                             quantity=filled, price=trade.entry_price,
+                             detail="заявка исполнена, SL/TP взяты под контроль")
+            elif trade.status is TradeStatus.NEW and str(order.status) == "3":
+                trade.status = TradeStatus.CANCELLED
+                changed = True
+        if changed:
+            self._refresh_trades_table()
+
+    def on_cancel_selected_order(self) -> None:
+        row = self.orders_table.currentRow()
+        if row < 0:
+            QMessageBox.information(self, "Заявки", "Выберите заявку в таблице.")
+            return
+        item = self.orders_table.item(row, 0)
+        if item is None:
+            return
+        order_id = item.data(Qt.UserRole)
+        answer = QMessageBox.question(self, "Отмена заявки",
+                                      f"Отменить заявку {order_id}?",
+                                      QMessageBox.Yes | QMessageBox.No, QMessageBox.No)
+        if answer != QMessageBox.Yes:
+            return
+        self._set_status("Отмена заявки…")
+        self.runner.run("cancel", lambda: self.client.cancel_order(order_id),
+                        on_done=lambda report: (self._set_status("Заявка отменена"), self.on_refresh_orders()),
+                        on_error=lambda e: QMessageBox.critical(self, "Ошибка отмены", e))
+
+    # --------------------------------------------------------------- счёт
+    def refresh_account(self) -> None:
+        if not self.client.has_token:
+            return
+
+        def done(snapshot) -> None:
+            self.account_snapshot = snapshot
+            cash = snapshot.cash_free or snapshot.cash_total
+            positions = len([v for v in snapshot.positions.values() if v])
+            self.account_label.setText(f"свободно {_fmt_money(cash)} ₽ · позиций {positions}")
+
+        self.runner.run("account", self.client.account_snapshot, on_done=done,
+                        on_error=lambda e: self._set_status("Счёт: " + e))
+
+    # ------------------------------------------------------- позиции робота
+    def _refresh_trades_table(self) -> None:
+        rows = list(reversed(self.trades.trades))
+        self.trades_table.setRowCount(len(rows))
+        for row, trade in enumerate(rows):
+            pnl = trade.pnl
+            values = [
+                trade.created_at.strftime("%d.%m %H:%M:%S"),
+                trade.ticker,
+                trade.side.title,
+                str(trade.lots),
+                _fmt_price(trade.entry_price),
+                _fmt_price(trade.stop_price) if trade.stop_price else "—",
+                _fmt_price(trade.take_price) if trade.take_price else "—",
+                f"{trade.status.value}" + (f" ({trade.exit_reason})" if trade.exit_reason else ""),
+                _fmt_money(pnl) if pnl is not None else "—",
+            ]
+            for col, value in enumerate(values):
+                item = QTableWidgetItem(value)
+                item.setData(Qt.UserRole, trade.client_order_id)
+                if col == 2:
+                    item.setForeground(QColor(BUY if trade.side is Side.BUY else SELL))
+                if col == 8 and pnl is not None:
+                    item.setForeground(QColor(BUY if pnl >= 0 else SELL))
+                if col in (4, 5, 6, 8):
+                    item.setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                self.trades_table.setItem(row, col, item)
+        stats = self.trades.stats()
+        self.stats_label.setText(
+            f"закрыто {stats['closed']} · прибыльных {stats['wins']} · "
+            f"winrate {stats['winrate']:.0f}% · итог {_fmt_money(stats['pnl'])} ₽ (+ комиссия в расчёте)"
+        )
+
+
+# --- вспомогательные ---------------------------------------------------------
+
+def _card_title(text: str) -> QLabel:
+    label = QLabel(text)
+    label.setObjectName("CardTitle")
+    return label
+
+
+def _status_text(status: str) -> str:
+    mapping = {
+        "0": "новая",
+        "1": "частично исполнена",
+        "2": "исполнена",
+        "3": "отменена",
+        "5": "заменена",
+        "10": "ожидает подтверждения",
+        "11": "исполнена",
+    }
+    return mapping.get(str(status), str(status) or "—")
+
+
+def _fmt_price(value: Optional[float]) -> str:
+    if not value:
+        return "—"
+    if value >= 1000:
+        return f"{value:,.2f}".replace(",", " ")
+    return f"{value:.3f}".rstrip("0").rstrip(".")
+
+
+def _fmt_money(value: Optional[float]) -> str:
+    if value is None:
+        return "—"
+    return f"{value:,.2f}".replace(",", " ")
