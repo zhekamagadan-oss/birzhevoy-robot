@@ -1,6 +1,4 @@
-# Биржевой робот — нативное приложение (Kali Linux / Debian, Python 3.10+)
-# Установка:  ./install.sh   (создаёт .venv и ставит зависимости)
-
-PyQt5>=5.15.9,<5.16      # нативный GUI (Qt5 Widgets)
-requests>=2.28           # HTTP-клиент BCS Trade API
-websocket-client>=1.6    # WebSocket-поток: котировки, стакан, лента сделок
+# Python 3.10+ · Linux desktop
+PyQt5>=5.15.9,<5.16
+requests>=2.28
+websocket-client>=1.6

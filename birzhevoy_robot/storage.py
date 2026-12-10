@@ -1,12 +1,7 @@
-"""Локальное хранилище: настройки (JSON) и журнал заявок (SQLite).
-
-Refresh-токен по умолчанию НЕ сохраняется на диск. Пользователь может явно включить
-«запомнить токен» — тогда он пишется в settings.json с правами 0600.
-"""
+"""Локальный журнал и пользовательский список бумаг. Токены здесь не сохраняются."""
 
 from __future__ import annotations
 
-import base64
 import json
 import os
 import sqlite3
@@ -17,167 +12,153 @@ from typing import Any
 from . import config
 
 
-def _atomic_write(path: Path, text: str, mode: int = 0o600) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8")
-    os.replace(tmp, path)
-    try:
-        os.chmod(path, mode)
-    except OSError:
-        pass
-
-
-def _default_settings() -> dict[str, Any]:
-    return {
-        "watchlist": [dict(x) for x in config.DEFAULT_WATCHLIST],
-        "ticker": config.DEFAULT_TICKER,
-        "classCode": config.DEFAULT_CLASS_CODE,
-        "timeframe": config.DEFAULT_TIMEFRAME,
-        "lots": config.DEFAULT_LOTS,
-        "confirmOrders": config.CONFIRM_ORDERS,
-        "rememberToken": False,
-        "tokenCipher": "",
-        "clientId": config.BCS_CLIENT_ID_WRITE,
-        "autoRefreshSec": 3,
-        "windowGeometry": "",
-    }
-
-
-class Settings:
-    def __init__(self, path: Path = config.SETTINGS_FILE):
-        self.path = path
-        self.data = _default_settings()
-        self.load()
-
-    def load(self) -> None:
+class LocalStore:
+    def __init__(self, path: str | Path | None = None) -> None:
+        self.path = Path(path) if path else config.DATABASE_FILE
+        self.path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         try:
-            raw = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return
-        if not isinstance(raw, dict):
-            return
-        defaults = _default_settings()
-        for key, value in raw.items():
-            if key in defaults or key in ("watchlist",):
-                defaults[key] = value
-        if not isinstance(defaults.get("watchlist"), list) or not defaults["watchlist"]:
-            defaults["watchlist"] = _default_settings()["watchlist"]
-        self.data = defaults
+            os.chmod(self.path.parent, 0o700)
+        except OSError:
+            pass
+        self._connection = sqlite3.connect(str(self.path), check_same_thread=False)
+        self._connection.row_factory = sqlite3.Row
+        self._connection.execute("PRAGMA journal_mode=WAL")
+        self._connection.execute("PRAGMA foreign_keys=ON")
+        self._create_schema()
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
 
-    def save(self) -> None:
-        _atomic_write(self.path, json.dumps(self.data, ensure_ascii=False, indent=2))
+    def _create_schema(self) -> None:
+        with self._connection:
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS journal (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    event_type TEXT NOT NULL,
+                    ticker TEXT NOT NULL DEFAULT '',
+                    side TEXT NOT NULL DEFAULT '',
+                    quantity INTEGER NOT NULL DEFAULT 0,
+                    price TEXT NOT NULL DEFAULT '',
+                    amount TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT '',
+                    client_order_id TEXT NOT NULL DEFAULT '',
+                    details TEXT NOT NULL DEFAULT ''
+                )"""
+            )
+            self._connection.execute(
+                """CREATE TABLE IF NOT EXISTS preferences (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL
+                )"""
+            )
 
-    # --- ярлыки --------------------------------------------------------------
-    def get(self, key: str, default: Any = None) -> Any:
-        return self.data.get(key, default)
+    def record(
+        self,
+        event_type: str,
+        *,
+        ticker: str = "",
+        side: str = "",
+        quantity: int = 0,
+        price: object = "",
+        amount: object = "",
+        status: str = "",
+        client_order_id: str = "",
+        details: str = "",
+    ) -> None:
+        # Не записываем HTTP headers, токены, тело авторизации или произвольные объекты.
+        clean = str(details).replace("\n", " ")[:500]
+        with self._connection:
+            self._connection.execute(
+                """INSERT INTO journal
+                (created_at,event_type,ticker,side,quantity,price,amount,status,client_order_id,details)
+                VALUES (?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    datetime.now().astimezone().isoformat(timespec="seconds"),
+                    str(event_type)[:50],
+                    str(ticker)[:20],
+                    str(side)[:20],
+                    int(quantity),
+                    str(price)[:40],
+                    str(amount)[:40],
+                    str(status)[:50],
+                    str(client_order_id)[:100],
+                    clean,
+                ),
+            )
 
-    def set(self, key: str, value: Any) -> None:
-        self.data[key] = value
+    def journal(self, limit: int = 500) -> list[dict[str, Any]]:
+        rows = self._connection.execute(
+            "SELECT * FROM journal ORDER BY id DESC LIMIT ?",
+            (max(1, min(limit, 5000)),),
+        ).fetchall()
+        return [dict(row) for row in rows]
 
-    @property
-    def watchlist(self) -> list[dict[str, Any]]:
-        result: list[dict[str, Any]] = []
-        for row in self.data.get("watchlist", []):
-            if not isinstance(row, dict):
-                continue
-            ticker = str(row.get("ticker", "")).strip().upper()
+    def save_watchlist(self, tickers: list[str]) -> None:
+        cleaned = list(dict.fromkeys(t.upper().strip() for t in tickers if t.strip()))
+        value = json.dumps(cleaned, ensure_ascii=False)
+        with self._connection:
+            self._connection.execute(
+                "INSERT INTO preferences(key,value) VALUES('watchlist',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (value,),
+            )
+
+    def load_watchlist(self) -> list[str] | None:
+        row = self._connection.execute(
+            "SELECT value FROM preferences WHERE key='watchlist'"
+        ).fetchone()
+        if not row:
+            return None
+        try:
+            data = json.loads(row["value"])
+        except (TypeError, json.JSONDecodeError):
+            return None
+        return (
+            [str(item).upper() for item in data if isinstance(item, str)]
+            if isinstance(data, list)
+            else None
+        )
+
+    def save_instruments(self, instruments: list[dict[str, Any]]) -> None:
+        safe_rows = []
+        for item in instruments:
+            ticker = str(item.get("ticker") or "").upper().strip()
             if not ticker:
                 continue
-            result.append({
-                "ticker": ticker,
-                "classCode": str(row.get("classCode") or config.DEFAULT_CLASS_CODE).upper(),
-                "name": str(row.get("name") or ""),
-                "lotSize": int(row.get("lotSize") or 1),
-            })
-        return result
+            safe_rows.append(
+                {
+                    "ticker": ticker,
+                    "name": str(item.get("name") or ticker)[:80],
+                    "lot_size": max(1, int(item.get("lot_size") or 1)),
+                    "class_code": str(item.get("class_code") or "TQBR")[:20],
+                    "tick_size": str(item.get("tick_size") or "0.01")[:24],
+                }
+            )
+        value = json.dumps(safe_rows, ensure_ascii=False)
+        with self._connection:
+            self._connection.execute(
+                "INSERT INTO preferences(key,value) VALUES('instruments',?) "
+                "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (value,),
+            )
 
-    def set_watchlist(self, rows: list[dict[str, Any]]) -> None:
-        self.data["watchlist"] = rows
-        self.save()
-
-    def add_to_watchlist(self, row: dict[str, Any]) -> None:
-        rows = self.watchlist
-        ticker = str(row["ticker"]).upper()
-        rows = [r for r in rows if r["ticker"] != ticker]
-        rows.insert(0, {
-            "ticker": ticker,
-            "classCode": str(row.get("classCode") or config.DEFAULT_CLASS_CODE).upper(),
-            "name": str(row.get("name") or ""),
-            "lotSize": int(row.get("lotSize") or 1),
-        })
-        self.set_watchlist(rows)
-
-    # --- токен ---------------------------------------------------------------
-    def store_token(self, token: str) -> None:
-        """Сохранить токен (обфускация, не шифрование — локальное удобство)."""
-        if not token:
-            self.data["tokenCipher"] = ""
-            self.data["rememberToken"] = False
-            self.save()
-            return
-        self.data["tokenCipher"] = base64.b64encode(token.encode("utf-8")).decode("ascii")
-
-    def load_token(self) -> str:
-        cipher = str(self.data.get("tokenCipher") or "")
-        if not cipher:
-            return ""
+    def load_instruments(self) -> list[dict[str, Any]] | None:
+        row = self._connection.execute(
+            "SELECT value FROM preferences WHERE key='instruments'"
+        ).fetchone()
+        if not row:
+            return None
         try:
-            return base64.b64decode(cipher.encode("ascii")).decode("utf-8")
-        except Exception:
-            return ""
-
-    def clear_token(self) -> None:
-        self.data["tokenCipher"] = ""
-        self.data["rememberToken"] = False
-        self.save()
-
-
-class TradeLog:
-    """Журнал выставленных заявок и событий (SQLite)."""
-
-    def __init__(self, path: Path = config.DB_FILE):
-        self.path = path
-        path.parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(str(path), check_same_thread=False)
-        self._conn.execute("PRAGMA journal_mode=WAL")
-        self._conn.execute(
-            """CREATE TABLE IF NOT EXISTS events (
-                   id INTEGER PRIMARY KEY AUTOINCREMENT,
-                   ts TEXT NOT NULL,
-                   kind TEXT NOT NULL,
-                   ticker TEXT,
-                   side TEXT,
-                   quantity REAL,
-                   price REAL,
-                   detail TEXT,
-                   payload TEXT
-               )"""
+            data = json.loads(row["value"])
+        except (TypeError, json.JSONDecodeError):
+            return None
+        return (
+            [item for item in data if isinstance(item, dict)]
+            if isinstance(data, list)
+            else None
         )
-        self._conn.commit()
-
-    def log(self, kind: str, *, ticker: str = "", side: str = "", quantity: float = 0.0,
-            price: float = 0.0, detail: str = "", payload: dict | None = None) -> None:
-        self._conn.execute(
-            "INSERT INTO events (ts, kind, ticker, side, quantity, price, detail, payload) "
-            "VALUES (?,?,?,?,?,?,?,?)",
-            (
-                datetime.now().isoformat(timespec="seconds"),
-                kind, ticker, side, quantity, price, detail,
-                json.dumps(payload, ensure_ascii=False) if payload else "",
-            ),
-        )
-        self._conn.commit()
-
-    def recent(self, limit: int = 200) -> list[tuple]:
-        cur = self._conn.execute(
-            "SELECT ts, kind, ticker, side, quantity, price, detail FROM events "
-            "ORDER BY id DESC LIMIT ?", (limit,)
-        )
-        return list(cur.fetchall())
 
     def close(self) -> None:
-        try:
-            self._conn.close()
-        except Exception:
-            pass
+        self._connection.close()

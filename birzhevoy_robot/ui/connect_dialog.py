@@ -1,199 +1,134 @@
-"""Диалог подключения к счёту БКС и предупреждение о рисках."""
+"""Диалог безопасного подключения к BCS Trade API."""
 
 from __future__ import annotations
 
-from PyQt5.QtCore import Qt
 from PyQt5.QtWidgets import (
-    QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QFrame,
-    QHBoxLayout, QLabel, QLineEdit, QMessageBox, QPushButton, QVBoxLayout, QWidget,
+    QCheckBox,
+    QDialog,
+    QDialogButtonBox,
+    QFrame,
+    QLabel,
+    QLineEdit,
+    QMessageBox,
+    QRadioButton,
+    QVBoxLayout,
+    QHBoxLayout,
 )
-
-from .. import config
-
-
-RISK_TEXT = """<b>Вы подключаетесь к реальному брокерскому счёту БКС.</b>
-<p>Заявки, отправленные из этого приложения, попадают на Московскую биржу и
-исполняются с реальными деньгами. Отменить уже исполненную сделку нельзя.</p>
-<ul>
-<li>Робот выставляет заявки по вашей команде (кнопки «Купить» / «Продать»),
-    а также закрывает позицию по стоп-лоссу / тейк-профиту, если вы их указали.</li>
-<li>Стоп-лосс и тейк-профит контролируются программой на вашем компьютере:
-    при закрытом приложении или обрыве связи они не сработают.</li>
-<li>Стоимость акций меняется, возможны убытки больше ожидаемых
-    (в том числе при торговле с плечом и по рыночным заявкам).</li>
-<li>Ответственность за выставленные через API заявки лежит на владельце счёта.</li>
-</ul>
-<p>Ниже — краткая инструкция по получению токена. Токен нигде не передаётся
-третьим лицам, кроме серверов БКС.</p>"""
-
-TOKEN_HELP = """<b>Где взять токен (2 минуты):</b>
-<ol>
-<li>Войдите в <b>«БКС Мир инвестиций»</b> на сайте, раздел «Профиль».</li>
-<li>Выберите свой брокерский счёт → <b>«Токены API»</b> → «Выпустить токен».</li>
-<li>Тип токена: <b>«для торговли и чтения данных»</b> (trade-api-write).</li>
-<li>Скопируйте токен и вставьте его в поле ниже. Он показывается один раз.</li>
-</ol>"""
-
-
-class RiskDialog(QDialog):
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("Перед началом торговли")
-        self.setMinimumWidth(620)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(22, 20, 22, 18)
-        layout.setSpacing(14)
-
-        title = QLabel("Соглашение о рисках")
-        title.setObjectName("PageTitle")
-        layout.addWidget(title)
-
-        body = QLabel(RISK_TEXT)
-        body.setWordWrap(True)
-        body.setTextFormat(Qt.RichText)
-        layout.addWidget(body)
-
-        self.accept_risks = QCheckBox(
-            "Я понимаю риски и принимаю их. Торгую на реальном счёте осознанно."
-        )
-        layout.addWidget(self.accept_risks)
-
-        buttons = QDialogButtonBox()
-        self.ok_button = buttons.addButton("Согласен, продолжить", QDialogButtonBox.AcceptRole)
-        self.ok_button.setObjectName("Primary")
-        self.ok_button.setEnabled(False)
-        cancel = buttons.addButton("Выйти", QDialogButtonBox.RejectRole)
-        self.accept_risks.toggled.connect(self.ok_button.setEnabled)
-        buttons.accepted.connect(self.accept)
-        buttons.rejected.connect(self.reject)
-        layout.addWidget(buttons)
-        self._cancel = cancel
-
-    def reject(self) -> None:
-        # Закрытие окна = отказ от работы с реальным счётом
-        self.done(QDialog.Rejected)
 
 
 class ConnectDialog(QDialog):
-    """Подключение к счёту: вставка refresh-токена и проверка доступа."""
-
-    def __init__(self, settings, parent=None, test_func=None):
+    def __init__(self, parent=None) -> None:
         super().__init__(parent)
-        self.settings = settings
-        self.test_func = test_func
-        self.connected_info: str = ""
-        self.setWindowTitle("Подключение к счёту БКС")
-        self.setMinimumWidth(660)
+        self.setWindowTitle("Подключение к БКС")
+        self.setModal(True)
+        self.setMinimumWidth(500)
+        self.refresh_token = ""
+        self.write_access = True
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(22, 20, 22, 18)
-        layout.setSpacing(14)
+        layout.setSpacing(12)
 
-        title = QLabel("Подключение к реальному счёту БКС")
-        title.setObjectName("PageTitle")
+        title = QLabel("Подключить брокерский счёт")
+        title.setStyleSheet("font-size: 18px; font-weight: 700; color: #f2f6fb")
+        subtitle = QLabel(
+            "Токен передаётся только в BCS Trade API и хранится в памяти до отключения."
+        )
+        subtitle.setWordWrap(True)
+        subtitle.setStyleSheet("color: #93a0b2")
         layout.addWidget(title)
+        layout.addWidget(subtitle)
 
-        help_label = QLabel(TOKEN_HELP)
-        help_label.setWordWrap(True)
-        help_label.setTextFormat(Qt.RichText)
-        layout.addWidget(help_label)
+        scope_frame = QFrame()
+        scope_layout = QVBoxLayout(scope_frame)
+        scope_layout.setContentsMargins(12, 10, 12, 10)
+        scope_layout.setSpacing(8)
+        scope_frame.setStyleSheet(
+            "QFrame { background: #171e2a; border: 1px solid #2b3546; border-radius: 7px; }"
+        )
+        self.trade_radio = QRadioButton("Чтение и торговля  ·  trade-api-write")
+        self.read_radio = QRadioButton("Только чтение  ·  trade-api-read")
+        self.trade_radio.setChecked(True)
+        self.read_radio.toggled.connect(self._set_scope)
+        scope_layout.addWidget(self.trade_radio)
+        scope_layout.addWidget(self.read_radio)
+        layout.addWidget(scope_frame)
 
-        form_card = QFrame()
-        form_card.setObjectName("Card")
-        form = QFormLayout(form_card)
-        form.setContentsMargins(16, 14, 16, 14)
-        form.setSpacing(10)
-
-        token_row = QWidget()
-        token_layout = QHBoxLayout(token_row)
-        token_layout.setContentsMargins(0, 0, 0, 0)
+        token_label = QLabel("Refresh-токен БКС")
+        token_label.setStyleSheet("font-weight: 600; color: #cad3df")
+        layout.addWidget(token_label)
+        token_row = QHBoxLayout()
         self.token_edit = QLineEdit()
         self.token_edit.setEchoMode(QLineEdit.Password)
-        self.token_edit.setPlaceholderText("вставьте refresh-токен из личного кабинета БКС")
-        self.show_button = QPushButton("Показать")
-        self.show_button.setCheckable(True)
-        self.show_button.toggled.connect(self._toggle_echo)
-        token_layout.addWidget(self.token_edit, 1)
-        token_layout.addWidget(self.show_button)
-        form.addRow("Refresh-токен", token_row)
-
-        self.scope_combo = QComboBox()
-        self.scope_combo.addItem("Торговля и чтение (trade-api-write)", config.BCS_CLIENT_ID_WRITE)
-        self.scope_combo.addItem("Только чтение (trade-api-read)", config.BCS_CLIENT_ID_READ)
-        form.addRow("Права токена", self.scope_combo)
-
-        self.remember_check = QCheckBox("Запомнить токен на этом компьютере (файл 0600)")
-        form.addRow("", self.remember_check)
-
-        layout.addWidget(form_card)
-
-        self.risk_check = QCheckBox(
-            "Подтверждаю: понимаю риски торговли на реальном счёте и согласен(на) с ними."
+        self.token_edit.setPlaceholderText(
+            "Вставьте полный токен из личного кабинета БКС"
         )
-        layout.addWidget(self.risk_check)
+        self.token_edit.setMinimumHeight(38)
+        self.show_token = QCheckBox("Показать")
+        self.show_token.toggled.connect(self._toggle_visibility)
+        token_row.addWidget(self.token_edit, 1)
+        token_row.addWidget(self.show_token)
+        layout.addLayout(token_row)
 
-        self.status_label = QLabel("")
-        self.status_label.setWordWrap(True)
-        self.status_label.setObjectName("Muted")
-        layout.addWidget(self.status_label)
+        caution = QLabel(
+            "Токен не записывается в настройки и журнал. Не вставляйте в это окно пароль от личного кабинета. "
+            "Для реального счёта заявки исполняются брокером, а рыночная цена может отличаться от ожидаемой."
+        )
+        caution.setWordWrap(True)
+        caution.setStyleSheet(
+            "background: #20242d; border-left: 3px solid #e5a94e; padding: 10px; color: #d0c5ad"
+        )
+        layout.addWidget(caution)
 
-        buttons = QDialogButtonBox()
-        self.connect_button = buttons.addButton("Проверить и подключиться", QDialogButtonBox.ActionRole)
-        self.connect_button.setObjectName("Primary")
-        cancel = buttons.addButton("Отмена", QDialogButtonBox.RejectRole)
-        self.connect_button.clicked.connect(self._on_connect)
-        cancel.clicked.connect(self.reject)
+        self.ack = QCheckBox(
+            "Понимаю: это реальный счёт, за отправленные заявки отвечаю я."
+        )
+        layout.addWidget(self.ack)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Cancel)
+        self.connect_button = buttons.addButton(
+            "Проверить подключение", QDialogButtonBox.AcceptRole
+        )
+        self.connect_button.setObjectName("PrimaryButton")
+        buttons.rejected.connect(self.reject)
+        self.connect_button.clicked.connect(self._accept_if_valid)
         layout.addWidget(buttons)
+        self.token_edit.setFocus()
 
-        self._prefill()
-
-    def _prefill(self) -> None:
-        token = self.settings.load_token()
-        if token:
-            self.token_edit.setText(token)
-        self.remember_check.setChecked(bool(self.settings.get("rememberToken", False)))
-        idx = self.scope_combo.findData(self.settings.get("clientId") or config.BCS_CLIENT_ID_WRITE)
-        if idx >= 0:
-            self.scope_combo.setCurrentIndex(idx)
-        self.risk_check.setChecked(False)
-
-    def _toggle_echo(self, visible: bool) -> None:
+    def _toggle_visibility(self, visible: bool) -> None:
         self.token_edit.setEchoMode(QLineEdit.Normal if visible else QLineEdit.Password)
-        self.show_button.setText("Скрыть" if visible else "Показать")
 
-    def values(self) -> tuple[str, str, bool]:
-        return (
-            self.token_edit.text().strip(),
-            self.scope_combo.currentData(),
-            self.remember_check.isChecked(),
-        )
+    def _set_scope(self, read_only: bool) -> None:
+        self.write_access = not read_only
+        if read_only:
+            self.ack.setText(
+                "Понимаю, что подключаю реальный счёт только для чтения; торговые заявки будут отключены."
+            )
+        else:
+            self.ack.setText(
+                "Понимаю, что подключаю реальный счёт и сам отвечаю за каждую отправленную заявку."
+            )
 
-    def _on_connect(self) -> None:
-        token, _scope, _remember = self.values()
+    def _accept_if_valid(self) -> None:
+        token = self.token_edit.text().strip()
         if not token:
-            self._error("Вставьте refresh-токен из личного кабинета БКС.")
+            QMessageBox.warning(
+                self, "Нужен токен", "Вставьте полный refresh-токен БКС."
+            )
             return
-        if not self.risk_check.isChecked():
-            self._error("Для продолжения подтвердите согласие с рисками.")
+        if any(marker in token for marker in ("•", "*", "…", "...")):
+            QMessageBox.warning(
+                self,
+                "Токен выглядит замаскированным",
+                "Скопируйте полный токен в личном кабинете БКС, а не его маску.",
+            )
             return
-        self.connect_button.setEnabled(False)
-        self.connect_button.setText("Проверяю токен…")
-        self.status_label.setText("Соединяюсь с BCS Trade API…")
-        if self.test_func is None:
-            self.accept()
+        if not self.ack.isChecked():
+            QMessageBox.warning(
+                self,
+                "Подтвердите предупреждение",
+                "Чтобы подключиться, подтвердите понимание режима счёта.",
+            )
             return
-        try:
-            message = self.test_func(token, self.scope_combo.currentData())
-        except Exception as exc:  # noqa: BLE001 — текст ошибки показываем пользователю
-            self.connect_button.setEnabled(True)
-            self.connect_button.setText("Проверить и подключиться")
-            self.connect_button.setObjectName("Primary")
-            self._error(str(exc))
-            return
-        self.connected_info = message
+        self.refresh_token = token
         self.accept()
-
-    def _error(self, text: str) -> None:
-        self.status_label.setText(f"<span style='color:#f6465d'>{text}</span>")
-        self.status_label.setTextFormat(Qt.RichText)
-        QMessageBox.warning(self, "Не удалось подключиться", text)
