@@ -14,8 +14,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from birzhevoy_robot import config, update
 
-# ⚠️ Замените на свой репозиторий (владелец/имя)
-REPO = "YOUR_GITHUB_USER/birzhevoy-robot"
+# ⚠️ Репозиторий владельца (владелец/имя)
+REPO = "zhekamagadan-oss/birzhevoy-robot"
 APP_VERSION = "0.8.1-alpha"
 VERSION_CODE = config.APP_VERSION_CODE + 1  # следующий за текущим (8 -> 9)
 BRANCH = "main"

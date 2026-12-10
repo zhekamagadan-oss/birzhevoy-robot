@@ -3,11 +3,17 @@
   "version": "0.8.1-alpha",
   "version_code": 9,
   "min_app_version_code": 1,
-  "created_at": "2026-12-10T10:03:42.001353+00:00",
+  "created_at": "2026-12-10T10:14:37.914419+00:00",
   "expires": null,
   "notes": "Автоматическая сборка релиза (подписано Ed25519).",
   "category": "UI",
   "files": [
+    {
+      "path": ".gitignore",
+      "size": 330,
+      "sha256": "61a1bf8dbc914e1110b659365296d037a50e2ce623c81f9166de85de482a1a90",
+      "op": "replace"
+    },
     {
       "path": ".pytest_cache/.gitignore",
       "size": 37,
@@ -34,14 +40,14 @@
     },
     {
       "path": ".pytest_cache/v/cache/nodeids",
-      "size": 519,
-      "sha256": "ebe06ee50edb8be6857d4e5e854fd48d61aa30d19fb1f1cbee57b332be51dafe",
+      "size": 625,
+      "sha256": "04ddd6ddd23db71ee442faa6d64e1cf0c6ca3488b5fd92284042b4339312ad3b",
       "op": "replace"
     },
     {
       "path": "README.md",
-      "size": 8059,
-      "sha256": "4199e1e3065314a70ebcda3650c38fcfc9de2c0bc4b4fefc14101cee0a461c41",
+      "size": 10662,
+      "sha256": "6795603a521a9622dfe7a810a5e7391ee7ddeafdb296c5c259af33fc15824125",
       "op": "replace"
     },
     {
@@ -190,8 +196,8 @@
     },
     {
       "path": "birzhevoy_robot/ui/updates.py",
-      "size": 7416,
-      "sha256": "e977a3a5bdcdddeb0d08bd1f9cc16a269da2cb04494a24307cfa32b3bc02dfb2",
+      "size": 10337,
+      "sha256": "d6e429b42914830399201dc4a573531e94ce4292baa2294c369c5988462d6b29",
       "op": "replace"
     },
     {
@@ -226,14 +232,14 @@
     },
     {
       "path": "tests/test_core.py",
-      "size": 6404,
-      "sha256": "8cba3eb064db6746a692e4ac8f0ff1cba381b7a8525ae638d587faf9debf890b",
+      "size": 8024,
+      "sha256": "7557d33a9bb9e190c68e4c96b12baf2a1e733af5385a3ecfd7e16f097fe0d528",
       "op": "replace"
     },
     {
       "path": "tools/build_release.py",
-      "size": 4106,
-      "sha256": "117dc803a040886e44a02c8496d1cdc8ed889dc9f4299c98160f611f5649738f",
+      "size": 4094,
+      "sha256": "e37ce284d346b7120edd2e477dede7cb1c423188ecdd28e2d15b4606466a5b28",
       "op": "replace"
     },
     {
@@ -241,8 +247,14 @@
       "size": 1590,
       "sha256": "c1bf476a2d755c2134729fbadbd8a9b1e39893f37889bdafe0260d3d5ca097fa",
       "op": "replace"
+    },
+    {
+      "path": "tools/publish.sh",
+      "size": 1346,
+      "sha256": "48c0283f97afba8482cbb12f866e60cc2fd7fe876989b3b33788c5b94f9998ab",
+      "op": "replace"
     }
   ],
-  "package_url": "https://raw.githubusercontent.com/YOUR_GITHUB_USER/birzhevoy-robot/main/releases/update.brupdate",
-  "signature": "F/m4xOHD6hpoC7yxSrMwCi1AtF0jAQEC2Kg0NcanL8N6WiZ38TduEifwgK2XqXB1J0VNzGKWJIOKbDVGwHt7Ag=="
+  "package_url": "https://raw.githubusercontent.com/zhekamagadan-oss/birzhevoy-robot/main/releases/update.brupdate",
+  "signature": "0JeW0k5Mw8fPzYE1tOIiiaxuHFoYteZOySAnatCAEEGqAC4VRXca3vZU6Umfb05kDk3FNRWHAr+zMd3axKJjDQ=="
 }
