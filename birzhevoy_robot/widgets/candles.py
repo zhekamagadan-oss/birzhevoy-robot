@@ -48,7 +48,7 @@ class CandlesChart(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setMinimumSize(420, 320)
+        self.setMinimumSize(380, 230)
         self.setMouseTracking(True)
         self._candles: list[Candle] = []
         self._timeframe = "M5"

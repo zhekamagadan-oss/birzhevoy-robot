@@ -28,10 +28,11 @@ class OrderBookWidget(QTableWidget):
         self.setSelectionMode(QAbstractItemView.NoSelection)
         self.setFocusPolicy(Qt.NoFocus)
         self.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.verticalHeader().setDefaultSectionSize(19)
+        self.verticalHeader().setDefaultSectionSize(17)
         self.setFont(mono_font(9))
         self.setMinimumHeight(240)
         self._book: Optional[OrderBook] = None
+        self._row_h = 17
         self._spread_row = 0
         self.price_clicked = None  # назначается снаружи: callable(price)
 
@@ -50,10 +51,28 @@ class OrderBookWidget(QTableWidget):
         self._book = book
         self._rebuild()
 
+    def resizeEvent(self, event):  # noqa: N802
+        """Стакан сам решает, сколько уровней показать: 3…12 с каждой стороны."""
+        super().resizeEvent(event)
+        depth = self._depth()
+        if self._book is not None and depth != getattr(self, "_depth_shown", None):
+            self._rebuild()
+
+    def _depth(self) -> int:
+        available = max(self.height() - self.horizontalHeader().height() - 4, 40)
+        rows = int(available // self._row_h)
+        # (2*depth + строка спреда) строк должны влезть
+        depth = max(2, min(12, (rows - 1) // 2))
+        return depth
+
     def _rebuild(self) -> None:
         book = self._book
-        asks = list(reversed(book.asks))[:20] if book else []
-        bids = book.bids[:20] if book else []
+        # На экране показываем 12 уровней с каждой стороны; остальное доступно
+        # прокруткой, а полный стакан приходит в 20 уровнях.
+        depth = self._depth()
+        self._depth_shown = depth
+        asks = list(reversed(book.asks))[:depth] if book else []
+        bids = book.bids[:depth] if book else []
         rows = len(asks) + len(bids) + 1
         self.setRowCount(rows)
         max_qty = max([l.quantity for l in asks + bids] or [1]) or 1

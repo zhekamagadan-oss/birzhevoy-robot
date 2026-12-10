@@ -11,8 +11,8 @@ from PyQt5.QtGui import QColor, QFont, QIcon, QPixmap, QPainter
 from PyQt5.QtWidgets import (
     QAbstractItemView, QCheckBox, QComboBox, QDoubleSpinBox, QFrame, QGridLayout,
     QHBoxLayout, QHeaderView, QLabel, QLineEdit, QListWidget, QListWidgetItem,
-    QMainWindow, QMessageBox, QPushButton, QSizePolicy, QSpinBox, QSplitter,
-    QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
+    QMainWindow, QMessageBox, QPushButton, QScrollArea, QSizePolicy, QSpinBox,
+    QSplitter, QTableWidget, QTableWidgetItem, QTabWidget, QVBoxLayout, QWidget,
 )
 
 from .. import config
@@ -70,7 +70,7 @@ class MainWindow(QMainWindow):
         self.setWindowTitle(f"{config.APP_NAME} — BCS Trade API")
         icon_path = Path(__file__).resolve().parents[2] / "assets" / "icon-256.png"
         self.setWindowIcon(QIcon(str(icon_path)) if icon_path.exists() else _icon("Б", "#3b82f6"))
-        self.setMinimumSize(1280, 820)
+        self.setMinimumSize(1120, 760)
         self.resize(1500, 940)
 
         self._build_ui()
@@ -253,50 +253,56 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(8)
 
-        top = QHBoxLayout()
+        # Шапка графика: 2 строки, цена и изменение — одной меткой (не наезжают)
+        top = QGridLayout()
+        top.setHorizontalSpacing(12)
+        top.setVerticalSpacing(2)
+
         self.ticker_label = QLabel(self.current_ticker)
         self.ticker_label.setStyleSheet("font-size:22px; font-weight:800;")
-        top.addWidget(self.ticker_label)
+        top.addWidget(self.ticker_label, 0, 0)
 
         self.instrument_label = QLabel("")
         self.instrument_label.setObjectName("Muted")
-        self.instrument_label.setMaximumWidth(180)
-        top.addWidget(self.instrument_label)
-        top.addSpacing(10)
+        self.instrument_label.setMaximumWidth(160)
+        top.addWidget(self.instrument_label, 0, 1)
 
         self.price_label = QLabel("—")
         self.price_label.setStyleSheet("font-size:20px; font-weight:800;")
-        top.addWidget(self.price_label)
-        self.change_label = QLabel("")
-        top.addWidget(self.change_label)
-        top.addStretch(1)
+        self.price_label.setMinimumWidth(232)
+        top.addWidget(self.price_label, 0, 2)
 
+        self._bid_ask_text = "бид —   аск —"
         self.bid_label = QLabel("бид —")
         self.bid_label.setObjectName("Buy")
         self.bid_label.setFont(mono_font(9))
+        top.addWidget(self.bid_label, 1, 0)
+
         self.ask_label = QLabel("аск —")
         self.ask_label.setObjectName("Sell")
         self.ask_label.setFont(mono_font(9))
-        top.addWidget(self.bid_label)
-        top.addWidget(self.ask_label)
-        top.addSpacing(6)
+        top.addWidget(self.ask_label, 1, 1)
 
+        tf_row = QHBoxLayout()
+        tf_row.setContentsMargins(0, 0, 0, 0)
+        tf_row.setSpacing(6)
+        tf_label = QLabel("ТФ")
+        tf_label.setObjectName("Muted")
         self.tf_combo = QComboBox()
         for tf in ("M1", "M5", "M15", "M30", "H1", "H4", "D"):
             self.tf_combo.addItem(tf)
         self.tf_combo.setCurrentText(str(self.settings.get("timeframe") or config.DEFAULT_TIMEFRAME))
         self.tf_combo.currentTextChanged.connect(self.on_timeframe_changed)
-        tf_label = QLabel("ТФ")
-        tf_label.setObjectName("Muted")
-        top.addWidget(tf_label)
-        self.tf_combo.setFixedWidth(70)
-        top.addWidget(self.tf_combo)
-
+        self.tf_combo.setFixedWidth(72)
         self.refresh_button = QPushButton("↻")
         self.refresh_button.setFixedWidth(34)
         self.refresh_button.setToolTip("Перезагрузить свечи с сервера БКС")
         self.refresh_button.clicked.connect(self.reload_market_data)
-        top.addWidget(self.refresh_button)
+        tf_row.addWidget(tf_label)
+        tf_row.addWidget(self.tf_combo)
+        tf_row.addWidget(self.refresh_button)
+        top.addLayout(tf_row, 1, 3)
+        top.setColumnStretch(2, 1)
         layout.addLayout(top)
 
         self.chart = CandlesChart()
@@ -316,40 +322,42 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(10)
 
-        # --- стакан
+        # --- стакан и лента: прокручиваются, если окно низкое
+        market_box = QWidget()
+        market_layout = QVBoxLayout(market_box)
+        market_layout.setContentsMargins(0, 0, 0, 0)
+        market_layout.setSpacing(10)
+
         book_card = QFrame()
         book_card.setObjectName("Card")
         book_layout = QVBoxLayout(book_card)
-        book_layout.setContentsMargins(10, 10, 10, 10)
-        book_layout.setSpacing(6)
+        book_layout.setContentsMargins(10, 8, 10, 8)
+        book_layout.setSpacing(4)
         book_layout.addWidget(_card_title("СТАКАН"))
         self.book_widget = OrderBookWidget()
         self.book_widget.price_clicked = self._on_book_price_clicked
+        self.book_widget.setMinimumHeight(150)
         book_layout.addWidget(self.book_widget, 1)
-        layout.addWidget(book_card, 5)
+        market_layout.addWidget(book_card, 1)
 
-        # --- лента обезличенных сделок (рядом со стаканом)
-        tape_card = QFrame()
-        tape_card.setObjectName("Card")
-        tape_layout = QVBoxLayout(tape_card)
-        tape_layout.setContentsMargins(8, 8, 8, 8)
-        tape_layout.setSpacing(6)
-        tape_layout.addWidget(_card_title("ЛЕНТА СДЕЛОК"))
+        # Лента сделок — во вкладках внизу (рядом с заявками и позициями)
         self.tape_widget = TapeWidget()
-        tape_layout.addWidget(self.tape_widget, 1)
-        layout.addWidget(tape_card, 5)
+        self.tape_widget.verticalHeader().setDefaultSectionSize(17)
+        self.tape_widget.setMinimumHeight(64)
 
-        # --- заявка
+        layout.addWidget(market_box, 1)
+
+        # --- заявка: всегда внизу и всегда целиком видна
         order_card = QFrame()
         order_card.setObjectName("Card")
         order_layout = QVBoxLayout(order_card)
-        order_layout.setContentsMargins(12, 10, 12, 12)
-        order_layout.setSpacing(8)
+        order_layout.setContentsMargins(12, 8, 12, 10)
+        order_layout.setSpacing(6)
         order_layout.addWidget(_card_title("ЗАЯВКА"))
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(8)
-        grid.setVerticalSpacing(8)
+        grid.setVerticalSpacing(6)
 
         grid.addWidget(QLabel("Лотов"), 0, 0)
         self.lots_spin = QSpinBox()
@@ -401,6 +409,8 @@ class MainWindow(QMainWindow):
         self.take_pct_spin.setToolTip("Тейк-профит в процентах от цены входа")
         self.take_pct_spin.valueChanged.connect(self._apply_pct_levels)
         grid.addWidget(self.take_pct_spin, 2, 3)
+        grid.setColumnStretch(1, 1)
+        grid.setColumnStretch(3, 1)
         order_layout.addLayout(grid)
 
         self.limit_radio = QCheckBox("Лимитная заявка (снять — рыночная)")
@@ -416,7 +426,8 @@ class MainWindow(QMainWindow):
 
         self.order_summary = QLabel("")
         self.order_summary.setObjectName("Muted")
-        self.order_summary.setWordWrap(True)
+        self.order_summary.setWordWrap(False)
+        self.order_summary.setToolTip("Итог заявки: лоты, штуки, цена, сумма, риск и потенциал")
         self.order_summary.setFont(mono_font(9))
         order_layout.addWidget(self.order_summary)
 
@@ -424,27 +435,42 @@ class MainWindow(QMainWindow):
         buy_sell.setSpacing(10)
         self.buy_button = QPushButton("КУПИТЬ")
         self.buy_button.setObjectName("BuyButton")
-        self.buy_button.setMinimumHeight(44)
+        self.buy_button.setMinimumHeight(42)
         self.buy_button.setFont(QFont("DejaVu Sans", 12, QFont.Bold))
         self.buy_button.clicked.connect(lambda: self.on_submit(Side.BUY))
         self.sell_button = QPushButton("ПРОДАТЬ")
         self.sell_button.setObjectName("SellButton")
-        self.sell_button.setMinimumHeight(44)
+        self.sell_button.setMinimumHeight(42)
         self.sell_button.setFont(QFont("DejaVu Sans", 12, QFont.Bold))
         self.sell_button.clicked.connect(lambda: self.on_submit(Side.SELL))
         buy_sell.addWidget(self.buy_button)
         buy_sell.addWidget(self.sell_button)
         order_layout.addLayout(buy_sell)
-        layout.addWidget(order_card, 4)
 
-        panel.setMinimumWidth(400)
-        panel.setMaximumWidth(520)
+        for widget in (self.lots_spin, self.price_spin, self.stop_spin, self.take_spin,
+                       self.stop_pct_spin, self.take_pct_spin):
+            widget.setMinimumHeight(28)
+            widget.setMinimumWidth(104)
+
+        # Заявка не растягивается: ей хватает своей высоты, излишек уходит стакану
+        order_card.setSizePolicy(QSizePolicy.Preferred, QSizePolicy.Maximum)
+        layout.addWidget(order_card, 0)
+
+        panel.setMinimumWidth(430)
+        panel.setMaximumWidth(580)
         return panel
 
     # ---- нижние вкладки ----------------------------------------------------
     def _build_bottom_tabs(self) -> QWidget:
         self.tabs = QTabWidget()
-        self.tabs.setMaximumHeight(260)
+
+        tape_page = QWidget()
+        tape_page_layout = QVBoxLayout(tape_page)
+        tape_page_layout.setContentsMargins(0, 4, 0, 0)
+        tape_page_layout.addWidget(self.tape_widget)
+        self.tabs.addTab(tape_page, "Лента сделок")
+        self.tabs.setMaximumHeight(190)
+        self.tabs.setMinimumHeight(88)
 
         orders_page = QWidget()
         orders_layout = QVBoxLayout(orders_page)
@@ -712,11 +738,14 @@ class MainWindow(QMainWindow):
 
     def _apply_quote(self, quote: Quote) -> None:
         self.current_quote = quote
-        self.price_label.setText(_fmt_price(quote.last or quote.mid))
         color = BUY if quote.change >= 0 else SELL
-        self.price_label.setStyleSheet(f"font-size:22px; font-weight:800; color:{color};")
-        self.change_label.setText(f"{quote.change:+.2f} ({quote.change_rate:+.2f}%)")
-        self.change_label.setStyleSheet(f"color:{color};")
+        self.price_label.setStyleSheet("font-size:20px; font-weight:800;")
+        self.price_label.setText(
+            f'<span style="color:{color}">{_fmt_price(quote.last or quote.mid)}</span>'
+            f'<span style="font-size:11px; color:{color}">  {quote.change:+.2f} '
+            f'({quote.change_rate:+.2f}%)</span>'
+        )
+        self.price_label.setTextFormat(Qt.RichText)
         self.bid_label.setText("бид " + _fmt_price(quote.bid))
         self.ask_label.setText("аск " + _fmt_price(quote.ask))
         if self.price_spin.value() == 0 and quote.mid:
@@ -824,7 +853,8 @@ class MainWindow(QMainWindow):
         self.settings.set("classCode", self.current_class)
         self.ticker_label.setText(ticker)
         self.price_label.setText("—")
-        self.change_label.setText("")
+        self.bid_label.setText("бид —")
+        self.ask_label.setText("аск —")
         self.current_quote = None
         self.price_spin.setValue(0)
         self.stop_spin.setValue(0)
@@ -920,17 +950,15 @@ class MainWindow(QMainWindow):
         risk = abs(price - stop) * quantity if stop and price else 0.0
         reward = abs(take - price) * quantity if take and price else 0.0
         parts = [
-            f"{lots} лот × {lot_size} = {quantity} шт",
+            f"{lots}×{lot_size}={quantity} шт",
             f"цена {_fmt_price(price) if price else '—'}",
-            f"сумма {_fmt_money(cost)}",
+            f"сумма {_fmt_money(cost)} ₽",
         ]
         if risk:
-            parts.append(f"риск {_fmt_money(risk)}")
-        if reward:
-            parts.append(f"потенциал {_fmt_money(reward)}")
+            parts.append(f"риск {_fmt_money(risk)} ₽")
         if risk and reward:
             parts.append(f"R:R {reward / risk:.1f}")
-        self.order_summary.setText("  ·  ".join(parts))
+        self.order_summary.setText(" · ".join(parts))
         self._update_levels()
 
     def on_submit(self, side: Side) -> None:
