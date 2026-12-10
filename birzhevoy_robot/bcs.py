@@ -34,6 +34,7 @@
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 import uuid
@@ -171,6 +172,7 @@ class Portfolio:
 
     @property
     def total_value(self) -> float:
+        """Деньги (свободные + заблокированные) + рыночная стоимость бумаг."""
         return self.cash_total + self.positions_value
 
     @property
@@ -226,6 +228,8 @@ class BcsClient:
         self._client_id = client_id
         self._timeout = timeout
         self._access_token: Optional[str] = None
+        # диагностика: чем закончилась неудачная попытка /orders/sync (видно в логе UI)
+        self._sync_order_fallback_error: Optional[str] = None
         self._access_expires_at: float = 0.0
         self._session = requests.Session()
         self._session.trust_env = True  # учитывать системные прокси (HTTPS_PROXY и т.п.)
@@ -332,6 +336,9 @@ class BcsClient:
                     headers=self._auth_header(), timeout=self._timeout,
                 )
             except requests.RequestException as exc:
+                # без адреса не понять, куда шёл запрос; печатаем в отладочном режиме
+                if os.environ.get("BIRZHEVOY_DEBUG"):
+                    print(f"[BIRZHEVOY_DEBUG] {method} {url} -> {type(exc).__name__}: {exc}")
                 last_error = BcsError(_network_error_text(exc, "BCS Trade API"))
                 time.sleep(0.4 * (attempt + 1))
                 continue
@@ -425,50 +432,78 @@ class BcsClient:
     def portfolio(self) -> Portfolio:
         """Портфель: деньги, бумаги, средняя цена, текущая стоимость и P&L.
 
-        Источник — GET /portfolio (moneyLimit / depoLimit). Свободные деньги уточняются
-        по GET /limits (moneyLimits), если сервис ответил.
+        Схема БКС (https://cdn.bcs.ru/static/bcs/files/trade-api-docs.pdf):
+        · GET /portfolio — список позиций; type moneyLimit / moneyLimitAcquisition /
+          depoLimit / depoLimitAcquisition / futuresHolding; у денег quantity — объект
+          {type: "T1", value: 1234.5}, у бумаг — число (штуки) и ratioQuantity (лот);
+        · GET /limits — moneyLimits с свободным остатком и locked.
+
+        Деньги НЕ складываются по всем строкам: одна и та же сумма приходит в
+        moneyLimit и moneyLimitAcquisition (T0/T1/T2), иначе получается двойной счёт.
         """
         rows = self.raw_portfolio()
         result = Portfolio(fetched_at=datetime.now(MSK))
         accounts: set[str] = set()
+        money: dict[tuple[str, str], float] = {}
+        securities: dict[str, Position] = {}
         for item in rows:
             if not isinstance(item, dict):
                 continue
             account = str(item.get("account") or "")
             if account:
                 accounts.add(account)
-            itype = str(item.get("type", ""))
-            if itype in ("moneyLimit", "moneyLimitAcquisition"):
-                value = _f(item.get("currentValueRub")) or _f(item.get("quantity"))
-                result.cash_total += value
-                if itype == "moneyLimit":
-                    result.cash_free += _f(item.get("quantity")) or value
-            elif itype in ("depoLimit", "depoLimitAcquisition", "futuresHolding"):
+            itype = str(item.get("type", "")).lower()
+            if itype.startswith("money"):
+                # разные сроки расчётов — берём максимум по валюте/бирже, а не сумму
+                key = (str(item.get("exchange") or ""), str(item.get("currencyCode")
+                                                             or item.get("currency") or "RUB"))
+                value = (_money_value(item.get("currentValueRub")) or _money_value(item.get("currentValue"))
+                         or _money_value(item.get("quantity")) or _money_value(item.get("balanceValueRub")))
+                if value:
+                    money[key] = max(money.get(key, 0.0), value)
+            elif itype.startswith(("depolimit", "futuresholding")):
                 row = _parse_position(item)
-                if row and row.quantity:
-                    result.positions.append(row)
-        result.positions.sort(key=lambda p: p.value_rub, reverse=True)
+                if not row or not row.quantity:
+                    continue
+                previous = securities.get(row.ticker)
+                # depoLimit и depoLimitAcquisition описывают одну и ту же позицию
+                if previous is None or row.value_rub > previous.value_rub:
+                    securities[row.ticker] = row
+        result.positions = sorted(securities.values(), key=lambda p: p.value_rub, reverse=True)
         result.accounts = sorted(accounts)
+        result.cash_total = sum(money.values())
+        result.cash_free = result.cash_total
         try:
-            limits_free, limits_blocked = self.cash_limits()
+            limits_free, limits_blocked, limits_total = self.cash_limits()
         except BcsError:
-            limits_free, limits_blocked = 0.0, 0.0
+            limits_free = limits_blocked = limits_total = 0.0
+        if limits_total:
+            result.cash_total = limits_total
         if limits_free:
             result.cash_free = limits_free
-        if limits_blocked:
-            result.cash_blocked = limits_blocked
+        result.cash_blocked = limits_blocked or max(result.cash_total - result.cash_free, 0.0)
         return result
 
-    def cash_limits(self) -> tuple[float, float]:
-        """(свободные деньги, заблокировано) по сервису «Лимиты»."""
+    def cash_limits(self) -> tuple[float, float, float]:
+        """(свободные деньги, заблокировано, всего) по сервису «Лимиты»."""
         payload = self._request("GET", config.BCS_LIMITS_URL)
         data = payload.get("data") if isinstance(payload, dict) else payload
-        if isinstance(data, dict):
-            for row in data.get("moneyLimits") or []:
-                if not isinstance(row, dict):
-                    continue
-                return _f(row.get("free")), _f(row.get("blocked"))
-        return 0.0, 0.0
+        if not isinstance(data, dict):
+            return 0.0, 0.0, 0.0
+        free = blocked = total = 0.0
+        rows = data.get("moneyLimits") or data.get("moneyLimit") or []
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            # в разных версиях API: free / openBalance / quantity{type,value}
+            row_free = (_f(row.get("free")) or _f(row.get("openBalance"))
+                        or _money_value(row.get("quantity")))
+            row_blocked = _f(row.get("locked")) or _f(row.get("blocked"))
+            row_total = _f(row.get("currentBalance")) or (row_free + row_blocked)
+            free = max(free, row_free)
+            blocked = max(blocked, row_blocked)
+            total = max(total, row_total)
+        return free, blocked, total
 
     def account_snapshot(self) -> AccountSnapshot:
         portfolio = self.portfolio()
@@ -513,10 +548,49 @@ class BcsClient:
             if price is None or price <= 0:
                 raise BcsError("Для лимитной заявки нужна цена")
             body["price"] = round(float(price), 6)
-        url = f"{config.BCS_OPERATIONS_URL}/orders/sync" if sync else f"{config.BCS_OPERATIONS_URL}/orders"
-        payload = self._request("POST", url, body=body)
-        return parse_order(payload, client_order_id=body["clientOrderId"],
-                           ticker=ticker, class_code=class_code, side=str(side))
+        client_order_id = body["clientOrderId"]
+        sync_url = f"{config.BCS_OPERATIONS_URL}/orders/sync"
+        if sync:
+            # Живой /orders/sync отвечает 422 REQUIRED_FIELD "orderId", хотя в
+            # документации поля нет. Пробуем три варианта по порядку — какой-нибудь
+            # сервер примет, и заявка уйдёт с первого же запроса.
+            for extra in ({"orderId": client_order_id}, {}):
+                try:
+                    payload = self._request("POST", sync_url, body={**body, **extra})
+                except BcsError as exc:
+                    if exc.status not in (400, 404, 405, 422):
+                        raise                    # 401/403/429/5xx — не наша вина, пробрасываем
+                    self._sync_order_fallback_error = str(exc)
+                    continue
+                return parse_order(payload, client_order_id=client_order_id,
+                                   ticker=ticker, class_code=class_code, side=str(side))
+        # Асинхронное создание: тело без orderId, статус добираем опросом.
+        payload = self._request("POST", f"{config.BCS_OPERATIONS_URL}/orders", body=body)
+        report = parse_order(payload, client_order_id=client_order_id,
+                             ticker=ticker, class_code=class_code, side=str(side))
+        return self.order_status(client_order_id, fallback=report)
+
+    def order_status(self, client_order_id: str, fallback: Optional[OrderReport] = None,
+                     attempts: int = 3) -> OrderReport:
+        """Дождаться статуса заявки по clientOrderId (для асинхронного создания)."""
+        import time as _time
+        last = fallback
+        for _ in range(max(attempts, 1)):
+            try:
+                payload = self._request(
+                    "GET", f"{config.BCS_OPERATIONS_URL}/orders",
+                    params={"orderIdType": "ClientOrderId", "orderId": client_order_id},
+                )
+            except BcsError:
+                break
+            items = _as_list(payload, ("orders", "data", "items"))
+            for item in items:
+                if str(item.get("clientOrderId")) == client_order_id:
+                    return parse_order(item, client_order_id=client_order_id,
+                                       ticker=fallback.ticker if fallback else "",
+                                       class_code=fallback.class_code if fallback else "")
+            _time.sleep(0.35)
+        return last or OrderReport(client_order_id=client_order_id)
 
     def cancel_order(self, client_order_id: str) -> OrderReport:
         """Отмена заявки. Пробуем новый метод /orders/cancel, затем устаревший путь."""
@@ -579,6 +653,13 @@ def _as_list(payload: Any, keys: tuple[str, ...]) -> list[dict[str, Any]]:
         if "items" in payload and isinstance(payload["items"], list):
             return [x for x in payload["items"] if isinstance(x, dict)]
     return []
+
+
+def _money_value(value: Any) -> float:
+    """Деньги в ответе БКС: число или объект {type: "T1", value: 1234.5}."""
+    if isinstance(value, dict):
+        return _f(value.get("value"))
+    return _f(value)
 
 
 def _f(value: Any) -> float:
@@ -667,16 +748,20 @@ def _describe_http_error(resp: requests.Response) -> str:
 
 
 def _parse_position(item: dict[str, Any]) -> Optional[Position]:
-    """Одна запись depoLimit -> Position. Поля БКС могут отсутствовать — считаем из того, что есть."""
+    """Строка портфеля (depoLimit / futuresHolding) -> Position.
+
+    quantity бывает числом (штуки) или объектом {type, value}; лотность — ratioQuantity.
+    Поля могут отсутствовать — считаем из того, что есть.
+    """
     ticker = str(item.get("ticker") or item.get("baseAssetTicker") or "").strip().upper()
-    if not ticker:
+    if not ticker or ticker == "RUB":
         return None
-    quantity = abs(_f(item.get("quantity")))
-    lot_size = int(item.get("ratioQuantity") or item.get("lotSize") or 1) or 1
+    quantity = abs(_money_value(item.get("quantity")))
+    lot_size = int(_f(item.get("ratioQuantity")) or _f(item.get("lotSize")) or 1) or 1
     current_price = _f(item.get("currentPrice"))
     average_price = _f(item.get("balancePrice") or item.get("averagePrice") or item.get("openPrice"))
-    value = _f(item.get("currentValueRub"))
-    cost = _f(item.get("balanceValueRub"))
+    value = _f(item.get("currentValueRub")) or _f(item.get("currentValue"))
+    cost = _f(item.get("balanceValueRub")) or _f(item.get("balanceValue"))
     if not value and current_price:
         value = current_price * quantity
     if not cost and average_price:
