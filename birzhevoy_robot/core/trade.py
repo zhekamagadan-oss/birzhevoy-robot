@@ -16,6 +16,7 @@ from .direction import Direction, distances
 
 
 class TradeStatus(Enum):
+    SENT = "отправлена, статус неизвестен"   # брокер ещё не подтвердил ничего
     PENDING = "ждёт исполнения"
     ACTIVE = "в работе"
     CLOSING = "закрывается"
@@ -29,12 +30,21 @@ class TradeStatus(Enum):
         return self is TradeStatus.ACTIVE
 
     @property
+    def is_unconfirmed(self) -> bool:
+        """Статус «мы отправили, но подтверждения от брокера нет»."""
+        return self in (TradeStatus.SENT, TradeStatus.PENDING)
+
+    @property
     def is_finished(self) -> bool:
         return self in (TradeStatus.CLOSED, TradeStatus.REJECTED, TradeStatus.CANCELLED)
 
 
 # какие переходы разрешены; всё остальное — ошибка логики, а не «редкий случай»
 TRANSITIONS: dict[TradeStatus, set[TradeStatus]] = {
+    # без подтверждения брокера сделка может только ждать или быть отклонённой
+    # ACTIVE из SENT — когда исполнение подтвердил портфель, а не ответ заявки
+    TradeStatus.SENT: {TradeStatus.PENDING, TradeStatus.ACTIVE, TradeStatus.REJECTED,
+                       TradeStatus.CANCELLED},
     TradeStatus.PENDING: {TradeStatus.ACTIVE, TradeStatus.REJECTED, TradeStatus.CANCELLED},
     TradeStatus.ACTIVE: {TradeStatus.CLOSING, TradeStatus.CLOSED},
     TradeStatus.CLOSING: {TradeStatus.CLOSED, TradeStatus.ACTIVE},
@@ -60,7 +70,7 @@ class Trade:
     take_price: Optional[float] = None
     client_order_id: str = field(default_factory=lambda: str(uuid.uuid4()))
     created_at: datetime = field(default_factory=datetime.now)
-    status: TradeStatus = TradeStatus.PENDING
+    status: TradeStatus = TradeStatus.SENT
     exit_price: Optional[float] = None
     exit_reason: str = ""
     # заявка на выход: её id фиксируется заранее, чтобы после перезапуска не дублировать выход

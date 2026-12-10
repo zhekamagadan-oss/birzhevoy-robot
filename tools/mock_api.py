@@ -46,6 +46,8 @@ class MockState:
         self.reject_next: str = ""    # текст отказа для следующей заявки
         self.reject_status_next = False  # следующая заявка «принимается», но с отменой
         self.fill_next = True         # следующая заявка исполняется сразу
+        # подменить тело ответа на заявку (проверка Р-04); None — отвечать как обычно
+        self.status_next: dict | None = None
 
     # --- портфель ---------------------------------------------------------
     def portfolio(self) -> list[dict]:
@@ -121,6 +123,14 @@ class MockState:
             "status": STATUS_FILLED if self.fill_next else STATUS_ACTIVE,
             "createdAt": datetime.now().isoformat(timespec="seconds"),
         }
+        if self.status_next is not None:
+            payload = dict(self.status_next)
+            payload.setdefault("clientOrderId", order["clientOrderId"])
+            with self.lock:
+                if payload.get("status") in (2, "2", 11, "11") or payload.get("filledQuantity"):
+                    self.apply_to_account(order)
+                self.orders[order["clientOrderId"]] = order
+            return 200, payload
         with self.lock:
             self.orders[order["clientOrderId"]] = order
             self.counter["trades_created"] += 1

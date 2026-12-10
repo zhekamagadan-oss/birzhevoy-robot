@@ -260,6 +260,62 @@ class TestExecution(ScenarioBase):
         self.assertEqual(trade.points_at(305.0), -5.0)
 
 
+class TestOnlyRealStatuses(ScenarioBase):
+    """ТЗ §3.1: «в работе» — только по подтверждению брокера."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.service.connect()
+
+    def test_unknown_answer_is_not_active(self) -> None:
+        """Р-04: пустой ответ брокера не превращается в «исполнено»."""
+        self.state.status_next = {}          # 200 OK без статуса и количества
+        trade, result = self.submit_confirmed(self.plan(Direction.BUY))
+        self.assertIsNotNone(trade)
+        self.assertIs(trade.status, TradeStatus.SENT)
+        self.assertFalse(result.ok)
+        self.assertIn("не подтвердил", result.text)
+        self.assertIn("кабинет", result.text)
+        self.assertEqual(self.service.positions, [])
+        self.assertIsNone(trade.pnl)
+
+    def test_order_in_book_is_not_a_position(self) -> None:
+        """Р-04: заявка в стакане (статус 3) — ещё не позиция."""
+        self.state.fill_next = False         # заявка принимается, но не исполняется
+        trade, result = self.submit_confirmed(self.plan(Direction.BUY))
+        self.assertIs(trade.status, TradeStatus.PENDING)
+        self.assertFalse(result.ok)
+        self.assertIn("в стакане", result.text)
+        self.assertEqual(self.service.positions, [])
+        self.assertEqual(self.state.holdings["SBER"]["quantity"], 50)
+
+    def test_numeric_order_status_from_broker(self) -> None:
+        """Р-04: статус может прийти числом в orderStatus — трактуется так же."""
+        self.state.status_next = {"orderStatus": 2, "filledQuantity": 10,
+                                  "averagePrice": 300.0}
+        trade, result = self.submit_confirmed(self.plan(Direction.BUY))
+        self.assertTrue(result.ok, result.text)
+        self.assertIs(trade.status, TradeStatus.ACTIVE)
+
+    def test_borker_reject_leaves_no_position(self) -> None:
+        """Р-06: отказ брокера — запись «отклонена», позиции нет."""
+        self.state.reject_next = "Недостаточно средств"
+        trade, result = self.submit_confirmed(self.plan(Direction.BUY))
+        self.assertIs(trade.status, TradeStatus.REJECTED)
+        self.assertEqual(self.service.positions, [])
+        self.assertEqual(self.state.holdings["SBER"]["quantity"], 50)
+
+    def test_portfolio_confirms_entry(self) -> None:
+        """Р-04: исполнение, подтверждённое портфелем, переводит в «в работе»."""
+        self.state.status_next = {}          # ответ без статуса
+        trade, _ = self.submit_confirmed(self.plan(Direction.BUY))
+        self.assertIs(trade.status, TradeStatus.SENT)
+        self.state.holdings["SBER"]["quantity"] = 60   # брокер всё-таки исполнил
+        self.service.reconcile(self.client.account())
+        self.assertIs(trade.status, TradeStatus.ACTIVE)
+        self.assertTrue(trade.confirmed_by_portfolio)
+
+
 class TestExits(ScenarioBase):
     def setUp(self) -> None:
         super().setUp()

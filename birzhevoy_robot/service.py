@@ -16,8 +16,8 @@ from dataclasses import dataclass, field
 from typing import Iterable, Optional
 
 from .core import (Account, Direction, ExitSignal, Trade, TradeBook, TradeStatus,
-                   TransitionError, check_order, describe_status, is_rejected,
-                   stop_for, take_for, valid_levels)
+                   TransitionError, check_order, describe_status,
+                   is_rejected, stop_for, take_for, valid_levels)
 from .journal import Journal
 from .bcs import BcsClient, BcsError, OrderReport, Quote
 
@@ -279,32 +279,44 @@ class Service:
         return self._apply_report(trade, report)
 
     def _apply_report(self, trade: Trade, report: OrderReport) -> tuple[Trade, TextResult]:
-        """Перевести сделку по ответу брокера: исполнено, активно или отклонено."""
+        """Перевести сделку по ответу брокера.
+
+        Правило (ТЗ Р-04): «в работе» — только по подтверждению. Статус 2/11 или
+        положительное исполненное количество. Заявка, стоящая в стакане (3), — это
+        ещё не позиция: бумаги на счёте нет.
+        """
         if report.client_order_id:
             trade.client_order_id = report.client_order_id
         if report.average_price:
             trade.filled_price = report.average_price
         if is_rejected(report.status):
-            reason = (self.client.last_sync_error or f"брокер вернул статус "
-                      f"{describe_status(report.status)}")
+            reason = (self.client.last_sync_error or "брокер вернул статус "
+                      f"«{describe_status(report.status)}»")
             trade.move_to(TradeStatus.REJECTED, message=reason)
             self._persist(trade)
             return trade, TextResult(f"Заявка отклонена: {reason}", ok=False)
 
         filled = report.filled_quantity > 0 or report.status in {"2", "11"}
-        if filled or report.status == "3":
+        if filled:
             if not trade.filled_price:
                 trade.filled_price = report.average_price or trade.entry_price
-            trade.move_to(TradeStatus.ACTIVE,
-                          message="исполнена" if filled else "выставлена в стакан")
+            trade.move_to(TradeStatus.ACTIVE, message="исполнена")
             self._persist(trade)
-            level_text = self._levels_text(trade)
-            return trade, TextResult(f"{trade.ticker}: в работе, {level_text}" if filled
-                                     else f"{trade.ticker}: заявка в стакане (статус "
-                                          f"{describe_status(report.status)})")
-        # ответ без статуса — заявка принята, ждём исполнения
+            return trade, TextResult(f"{trade.ticker}: исполнена, в работе. "
+                                     f"{self._levels_text(trade)}")
+        if report.status == "3":
+            trade.move_to(TradeStatus.PENDING, message="выставлена в стакан, ждём исполнения")
+            self._persist(trade)
+            return trade, TextResult(f"{trade.ticker}: заявка у брокера в стакане, "
+                                     f"исполнения пока нет", ok=False)
+        # ответ без статуса: заявка могла уйти, но подтверждения нет
         self._persist(trade)
-        return trade, TextResult(f"{trade.ticker}: заявка отправлена, ждём исполнения")
+        return trade, TextResult(self._unknown_text(trade), ok=False)
+
+    @staticmethod
+    def _unknown_text(trade: Trade) -> str:
+        return (f"{trade.ticker}: заявка отправлена, но брокер не подтвердил статус. "
+                f"Проверьте заявку в кабинете БКС — повторно не отправляйте.")
 
     @staticmethod
     def _levels_text(trade: Trade) -> str:
@@ -330,11 +342,13 @@ class Service:
         with self._lock:
             trades = list(self.book.active)
         for trade in trades:
-            if trade.status is TradeStatus.PENDING:
+            if trade.status.is_unconfirmed:
                 change = trade.position_change
-                if account.position(trade.ticker) >= (trade.baseline_position + change
-                                                      if change > 0 else trade.baseline_position):
-                    trade.move_to(TradeStatus.ACTIVE, message="исполнена (портфель)")
+                have = account.position(trade.ticker)
+                expected = trade.baseline_position + change
+                arrived = (have >= expected - 0.5) if change > 0 else (have <= expected + 0.5)
+                if arrived and abs(change) > 0:
+                    trade.move_to(TradeStatus.ACTIVE, message="исполнена (подтверждено портфелем)")
                     trade.confirmed_by_portfolio = True
                     results.append(TextResult(f"{trade.ticker}: исполнена, в работе"))
                     self._persist(trade)

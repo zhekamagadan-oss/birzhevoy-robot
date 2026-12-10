@@ -86,13 +86,13 @@ class TestJournal(TestCase):
     def test_upsert_does_not_duplicate(self) -> None:
         trade = self.trade()
         self.journal.save(trade)
-        trade.move_to(TradeStatus.ACTIVE)
+        trade.move_to(TradeStatus.ACTIVE)  # исполнение подтвердил портфель
         self.journal.save(trade)
         self.assertEqual(len(self.journal.load()), 1)
 
     def test_closed_trade_keeps_result(self) -> None:
         trade = self.trade()
-        trade.move_to(TradeStatus.ACTIVE)
+        trade.move_to(TradeStatus.ACTIVE)  # исполнение подтвердил портфель
         trade.close(290.0, "тейк-профит")
         self.journal.save(trade)
         loaded = self.journal.load()[0]
@@ -102,7 +102,7 @@ class TestJournal(TestCase):
 
     def test_drift_and_warning_survive_restart(self) -> None:
         trade = self.trade()
-        trade.move_to(TradeStatus.ACTIVE)
+        trade.move_to(TradeStatus.ACTIVE)  # исполнение подтвердил портфель
         trade.drifted = True
         trade.warning = "позиция закрыта вне робота"
         self.journal.save(trade)

@@ -15,6 +15,7 @@ import requests
 
 from .. import config
 from ..core import Account, Direction
+from ..tradelog import TradeLog
 from . import parsers
 from .models import Candle, Instrument, OrderBook, OrderReport, Quote, TapeTrade
 from .orders import build_order_body, validate_body
@@ -83,6 +84,13 @@ def _looks_like_endpoint_problem(exc: "BcsError") -> bool:
                                              "НЕ ХВАТАЕТ ПОЛЕЙ", "ЛИШНИЕ ПОЛЯ"))
 
 
+def _safe_json(response: requests.Response) -> Any:
+    try:
+        return response.json()
+    except ValueError:
+        return (response.text or "")[:2000]
+
+
 def _network_error(exc: Exception) -> BcsError:
     text = str(exc)
     if "SSL" in text.upper() or "CERTIFICATE" in text.upper():
@@ -100,8 +108,10 @@ def _network_error(exc: Exception) -> BcsError:
 class BcsClient:
     """Клиент торгового API. Потокобезопасен для фоновых задач."""
 
-    def __init__(self, client_id: str = config.CLIENT_WRITE, *, session: Optional[requests.Session] = None):
+    def __init__(self, client_id: str = config.CLIENT_WRITE, *, session: Optional[requests.Session] = None,
+                 trade_log: Optional[TradeLog] = None):
         self.client_id = client_id
+        self.trade_log = trade_log if trade_log is not None else TradeLog(config.TRADE_LOG_FILE)
         self._session = session or requests.Session()
         self._lock = threading.Lock()
         self._refresh_token = ""
@@ -169,13 +179,16 @@ class BcsClient:
             headers = {}
             if auth:
                 headers["Authorization"] = f"Bearer {self.access_token(force=attempt > 0)}"
+            self.trade_log.request(method, url, body=body or ({"params": params} if params else None))
             try:
                 response = self._session.request(method, url, params=params, json=body,
                                                  headers=headers, timeout=config.REQUEST_TIMEOUT)
             except requests.RequestException as exc:
                 last = _network_error(exc)
+                self.trade_log.problem(f"{method} {url}: {last}")
                 time.sleep(0.3 * (attempt + 1))
                 continue
+            self.trade_log.response(method, url, response.status_code, _safe_json(response))
             if response.status_code == 429:
                 last = _describe_http_error(response)
                 time.sleep(0.5 * (attempt + 1))
@@ -201,6 +214,49 @@ class BcsClient:
         except BcsError:
             info.has_portfolio = False
         return info
+
+    def diagnose(self) -> list[tuple[str, bool, str]]:
+        """Самодиагностика без выставления заявки (ТЗ Р-11).
+
+        Возвращает список (что проверяли, успех, пояснение). Ничего не отправляет
+        на биржу: только чтение и проверка прав.
+        """
+        checks: list[tuple[str, bool, str]] = []
+        checks.append(("Токен задан", bool(self._refresh_token),
+                       "refresh-токен есть" if self._refresh_token else
+                       "токен не введён — нажмите «Ввести токен БКС»"))
+        if not self._refresh_token:
+            return checks
+        try:
+            token = self.access_token(force=True)
+            checks.append(("Access-токен получен", bool(token), "токен обновлён"))
+        except BcsError as exc:
+            checks.append(("Access-токен получен", False, str(exc)))
+            return checks
+        checks.append(("Право торговли", self.is_tradable,
+                       "токен trade-api-write" if self.is_tradable else
+                       "токен только для чтения — торговля будет заблокирована"))
+        try:
+            rows = self.raw_portfolio()
+            checks.append(("Портфель читается", bool(rows), f"строк в портфеле: {len(rows)}"))
+        except BcsError as exc:
+            checks.append(("Портфель читается", False, str(exc)))
+        try:
+            quotes = self.quotes([(config.DEFAULT_TICKER, config.DEFAULT_CLASS)])
+            price = quotes.get(config.DEFAULT_TICKER)
+            checks.append(("Котировки идут", bool(price and price.price),
+                           f"{config.DEFAULT_TICKER} {price.price:g}" if price else
+                           "котировки не пришли"))
+        except BcsError as exc:
+            checks.append(("Котировки идут", False, str(exc)))
+        try:
+            self.request("GET", f"{config.ORDERS_URL}/orders",
+                         params={"orderIdType": "1", "orderId": "diagnose-" + str(int(time.time()))})
+            checks.append(("Метод статуса заявок отвечает", True,
+                           "доступен; заявки не отправлялись"))
+        except BcsError as exc:
+            checks.append(("Метод статуса заявок отвечает", exc.status in (404,), str(exc)))
+        return checks
 
     # --- счёт ----------------------------------------------------------------
     def raw_portfolio(self) -> list[dict]:
@@ -267,6 +323,7 @@ class BcsClient:
                                 quantity=quantity, limit=limit, price=price,
                                 client_order_id=client_order_id)
         validate_body(body)
+        self.trade_log.order(body)
         sync_url = f"{config.ORDERS_URL}/orders/sync"
         self.last_sync_error = ""
         try:

@@ -10,7 +10,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Iterable, Optional
 
-from ..core import Account, Direction, Holding, add_money, merged_holdings
+from ..core import (Account, Direction, Holding, add_money, merged_holdings,
+                   status_from_order)
 from .models import Candle, Instrument, Level, OrderBook, OrderReport, Quote, TapeTrade
 
 MSK = timezone(timedelta(hours=3))
@@ -190,7 +191,8 @@ def parse_order(payload: Any, *, client_order_id: str = "") -> OrderReport:
     data = unwrap(payload)
     return OrderReport(
         client_order_id=str(data.get("clientOrderId") or client_order_id),
-        status=str(data.get("status") or ""),
+        # статус мог прийти строкой в status или цифрой в orderStatus
+        status=status_from_order(data),
         order_quantity=to_int(data.get("orderQuantity")),
         filled_quantity=to_int(data.get("filledQuantity") or data.get("executedQuantity")),
         price=to_float(data.get("price")),

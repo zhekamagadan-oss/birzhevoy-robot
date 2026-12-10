@@ -50,6 +50,9 @@ bind_base(os.environ.get("BIRZHEVOY_API_BASE", "https://be.broker.ru"))
 HTTP_RPS = 8.0
 REQUEST_TIMEOUT = 15.0
 
+# демо-режим выставляется флагом --demo; по умолчанию его нет
+DEMO_MODE = False
+
 # --- локальные данные --------------------------------------------------------
 def data_dir() -> Path:
     env = os.environ.get("BIRZHEVOY_HOME")
@@ -59,6 +62,7 @@ def data_dir() -> Path:
 DATA_DIR = data_dir()
 SETTINGS_FILE = DATA_DIR / "settings.json"
 JOURNAL_FILE = DATA_DIR / "journal.sqlite3"
+TRADE_LOG_FILE = DATA_DIR / "trade.log"
 
 # --- торговые значения по умолчанию -----------------------------------------
 DEFAULT_TICKER = "SBER"

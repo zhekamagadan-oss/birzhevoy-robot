@@ -37,11 +37,13 @@ def _demo_client(directory: str) -> None:
                           "--port", str(port)], stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL)
         time.sleep(0.6)
+    config.DEMO_MODE = True
     # адреса переключаем после того, как мок поднят
     config.bind_base(f"http://127.0.0.1:{port}")
     config.DATA_DIR = Path(directory)
     config.SETTINGS_FILE = config.DATA_DIR / "settings.json"
     config.JOURNAL_FILE = config.DATA_DIR / "journal.sqlite3"
+    config.TRADE_LOG_FILE = config.DATA_DIR / "trade.log"
 
 
 def main(argv: list[str] | None = None) -> int:

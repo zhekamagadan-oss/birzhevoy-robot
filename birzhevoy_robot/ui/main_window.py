@@ -12,13 +12,15 @@ from typing import Optional
 from PyQt5.QtCore import Qt, QTimer
 from PyQt5.QtWidgets import (QAction, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
                              QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox,
-                             QPushButton, QSplitter, QTabWidget, QVBoxLayout, QWidget)
+                             QPlainTextEdit, QPushButton, QSplitter, QTabWidget, QVBoxLayout,
+                             QWidget)
 
 from .. import config, theme
 from ..bcs import BcsClient
 from ..core import Direction, ExitSignal, TradeStatus
 from ..journal import Journal
 from ..service import OrderPreview, Plan, Service
+from ..tradelog import TradeLog
 from ..storage import Settings, load_settings, save_settings
 from ..worker import DataWorker, Feed
 from ..widgets import (CandleChart, ChartLevels, JournalTable, OrderBookWidget, OrderForm,
@@ -83,12 +85,15 @@ class MainWindow(QMainWindow):
     def __init__(self, settings: Optional[Settings] = None):
         super().__init__()
         self.settings = settings or load_settings()
-        self.setWindowTitle(f"{config.APP_NAME} {config.APP_VERSION}")
+        self.demo = bool(getattr(config, "DEMO_MODE", False))
+        title = f"{config.APP_NAME} {config.APP_VERSION}"
+        self.setWindowTitle(title + (" — ДЕМО" if self.demo else ""))
         self.resize(*self.settings.window)
         self.setMinimumSize(880, 560)
 
         self.journal = Journal(config.JOURNAL_FILE)
-        self.client = BcsClient()
+        self.trade_log = TradeLog(config.TRADE_LOG_FILE)
+        self.client = BcsClient(trade_log=self.trade_log)
         self.service = Service(self.client, self.journal)
         self.feed = Feed()
         self.worker: Optional[DataWorker] = None
@@ -122,6 +127,12 @@ class MainWindow(QMainWindow):
         self.connection_label = QLabel("не подключено")
         self.connection_label.setObjectName("dim")
         header = QHBoxLayout()
+        if self.demo:
+            demo_label = QLabel("ДЕМО · заявки не уходят на биржу")
+            demo_label.setStyleSheet(
+                f"background:{theme.CHIP_SELL_BG}; color:{theme.DOWN}; border:1px solid {theme.DOWN};"
+                f"border-radius:6px; padding:3px 10px; font-weight:bold;")
+            header.addWidget(demo_label)
         header.addWidget(QLabel("Счёт:"))
         header.addWidget(self.connection_label, 1)
         self.stream_label = QLabel("данные: —")
@@ -247,6 +258,67 @@ class MainWindow(QMainWindow):
         quit_action = QAction("Выход", self)
         quit_action.triggered.connect(self.close)
         menu.addAction(quit_action)
+
+        help_menu = self.menuBar().addMenu("Справка")
+        diagnose = QAction("Проверка торговли…", self)
+        diagnose.triggered.connect(self._show_diagnostics)
+        help_menu.addAction(diagnose)
+        log_action = QAction("Журнал обмена с БКС…", self)
+        log_action.triggered.connect(self._show_trade_log)
+        help_menu.addAction(log_action)
+
+    # --- справка -----------------------------------------------------------
+    def _show_diagnostics(self) -> None:
+        """Самодиагностика: заявок не отправляет, проверяет доступность методов."""
+        self.statusBar().showMessage("Проверяю подключение…")
+        rows = self.client.diagnose()
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Проверка торговли")
+        dialog.setMinimumWidth(560)
+        layout = QVBoxLayout(dialog)
+        form = QFormLayout()
+        for name, ok, detail in rows:
+            mark = QLabel("✔" if ok else "✘")
+            mark.setStyleSheet(f"color:{theme.UP if ok else theme.DOWN}; font-weight:bold;")
+            text = QLabel(detail)
+            text.setWordWrap(True)
+            line = QHBoxLayout()
+            line.addWidget(mark)
+            line.addWidget(QLabel(name + ":"))
+            line.addWidget(text, 1)
+            holder = QWidget()
+            holder.setLayout(line)
+            form.addRow(holder)
+        layout.addLayout(form)
+        tail = self.trade_log.tail(12)
+        if tail:
+            recent = QPlainTextEdit("".join(tail))
+            recent.setReadOnly(True)
+            recent.setMaximumHeight(160)
+            layout.addWidget(QLabel("Последние строки журнала обмена:"))
+            layout.addWidget(recent)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(dialog.reject)
+        buttons.accepted.connect(dialog.accept)
+        layout.addWidget(buttons)
+        dialog.exec_()
+
+    def _show_trade_log(self) -> None:
+        dialog = QDialog(self)
+        dialog.setWindowTitle("Журнал обмена с БКС")
+        dialog.resize(900, 520)
+        layout = QVBoxLayout(dialog)
+        path = QLabel(str(self.trade_log.path))
+        path.setObjectName("dim")
+        layout.addWidget(path)
+        view = QPlainTextEdit("".join(self.trade_log.tail(2000)) or "Журнал пуст")
+        view.setReadOnly(True)
+        layout.addWidget(view)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close)
+        buttons.rejected.connect(dialog.reject)
+        buttons.accepted.connect(dialog.accept)
+        layout.addWidget(buttons)
+        dialog.exec_()
 
     # --- подключение -------------------------------------------------------
     def _on_connect_clicked(self) -> None:
