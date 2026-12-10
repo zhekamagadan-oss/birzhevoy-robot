@@ -1,0 +1,20 @@
+# Runtime / локальные данные
+data/
+__pycache__/
+*.pyc
+*.pyo
+.arena/
+*.sqlite
+*.db
+*.log
+
+# Сборки/скриншоты вне репо
+*.zip
+shots/
+
+# Приватный ключ подписи (он ВНЕ репозитория — см. birzhevoy_keys/)
+update_signing_ed25519.pem
+
+# Python env
+.venv/
+venv/
