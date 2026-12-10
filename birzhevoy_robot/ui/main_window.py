@@ -19,7 +19,8 @@ from PyQt5.QtWidgets import (
 from .. import config
 from ..bcs import BcsClient, BcsError, Candle, OrderBook, Portfolio, Quote, looks_like_token_mask
 from ..market_feed import MarketFeed
-from ..robot import ExitSignal, Side, Trade, TradeBook, TradeStatus, levels_from_percent, validate_levels
+from ..robot import (ExitSignal, Side, Trade, TradeBook, TradeStatus, check_side_affordable,
+                     describe_status, levels_from_percent, validate_levels)
 from ..storage import Settings, TradeLog
 from ..tasks import TaskRunner
 from .connect_dialog import ConnectDialog, RiskDialog
@@ -69,12 +70,18 @@ class MainWindow(QMainWindow):
         self._quotes_busy = False
         self._last_candle_pull = 0.0
         self._feed_status = ""
+        self._feed_rest_busy = False
         self._portfolio_busy = False
 
         self.current_ticker = str(settings.get("ticker") or config.DEFAULT_TICKER)
         self.current_class = str(settings.get("classCode") or config.DEFAULT_CLASS_CODE)
         self.current_lot = 1
         self.tick_size = 0.01
+        # Направление, под которое сейчас посчитаны SL/TP и нарисованы уровни.
+        # Пока заявка не отправлена, направление переключается кнопкой (Купить/Продать).
+        self.order_side: Side = Side.BUY
+        # Пользователь уже видел уровни для этого направления (первый клик)
+        self._side_confirmed = False
         self.current_quote: Optional[Quote] = None
         self.last_entry_price = 0.0
         self._watch_quotes: dict[str, Quote] = {}
@@ -269,14 +276,15 @@ class MainWindow(QMainWindow):
         header.setSectionResizeMode(2, QHeaderView.Fixed)
         header.setSectionResizeMode(3, QHeaderView.Fixed)
         header.setSectionResizeMode(4, QHeaderView.Fixed)
-        self.watch_table.setColumnWidth(0, 56)
+        self.watch_table.setColumnWidth(0, 58)
         self.watch_table.setColumnWidth(2, 82)
         self.watch_table.setColumnWidth(3, 72)
         self.watch_table.setColumnWidth(4, 30)
-        self.watch_table.setMinimumWidth(360)
+        # цифры цены и % не должны сжиматься из-за длинного названия бумаги
+        self.watch_table.setMinimumWidth(392)
         self.watch_table.setTextElideMode(Qt.ElideRight)
         self.watch_table.setFont(mono_font(9))
-        self.watch_table.verticalHeader().setDefaultSectionSize(26)
+        self.watch_table.verticalHeader().setDefaultSectionSize(21)
         self.watch_table.cellClicked.connect(self._on_watch_clicked)
         self.watch_table.setSortingEnabled(False)
         layout.addWidget(self.watch_table, 1)
@@ -421,7 +429,15 @@ class MainWindow(QMainWindow):
         order_layout = QVBoxLayout(order_card)
         order_layout.setContentsMargins(10, 6, 10, 6)
         order_layout.setSpacing(4)
-        order_layout.addWidget(_card_title("ЗАЯВКА"))
+        order_title_row = QHBoxLayout()
+        order_title_row.setSpacing(6)
+        order_title_row.addWidget(_card_title("ЗАЯВКА"))
+        self.side_chip = QLabel("ПОКУПКА")
+        self.side_chip.setObjectName("SideChip")
+        self.side_chip.setAlignment(Qt.AlignCenter)
+        self.side_chip.setToolTip("Направление, под которое посчитаны стоп, тейк и уровни на графике")
+        order_title_row.addWidget(self.side_chip, 1)
+        order_layout.addLayout(order_title_row)
 
         grid = QGridLayout()
         grid.setHorizontalSpacing(8)
@@ -522,11 +538,15 @@ class MainWindow(QMainWindow):
         self.buy_button.setObjectName("BuyButton")
         self.buy_button.setMinimumHeight(38)
         self.buy_button.setFont(QFont("DejaVu Sans", 12, QFont.Bold))
+        self.buy_button.setToolTip("Покупка. Первый клик — посмотреть уровни на графике, "
+                                   "второй — выставить заявку.")
         self.buy_button.clicked.connect(lambda: self.on_submit(Side.BUY))
         self.sell_button = QPushButton("ПРОДАТЬ")
         self.sell_button.setObjectName("SellButton")
         self.sell_button.setMinimumHeight(42)
         self.sell_button.setFont(QFont("DejaVu Sans", 12, QFont.Bold))
+        self.sell_button.setToolTip("Продажа. Первый клик — посмотреть уровни на графике, "
+                                    "второй — выставить заявку.")
         self.sell_button.clicked.connect(lambda: self.on_submit(Side.SELL))
         buy_sell.addWidget(self.buy_button)
         buy_sell.addWidget(self.sell_button)
@@ -605,9 +625,10 @@ class MainWindow(QMainWindow):
         self.portfolio_summary.setObjectName("Muted")
         self.portfolio_summary.setFont(mono_font(10))
         self.portfolio_summary.setWordWrap(True)
+        self.portfolio_summary.setMinimumHeight(32)
         self.portfolio_summary.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         self.portfolio_summary.setMinimumWidth(0)
-        self.portfolio_summary.setMaximumHeight(34)
+        self.portfolio_summary.setMaximumHeight(60)
         layout.addWidget(self.portfolio_summary)
 
         self.portfolio_table = QTableWidget(0, len(PORTFOLIO_COLUMNS))
@@ -627,6 +648,12 @@ class MainWindow(QMainWindow):
         self.portfolio_table.verticalHeader().setDefaultSectionSize(21)
         self.portfolio_table.cellDoubleClicked.connect(self._on_portfolio_double_clicked)
         layout.addWidget(self.portfolio_table, 1)
+
+        self.positions_label = QLabel("Открытых позиций робота нет.")
+        self.positions_label.setObjectName("Muted")
+        self.positions_label.setWordWrap(True)
+        self.positions_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        layout.addWidget(self.positions_label)
 
         buttons = QHBoxLayout()
         refresh_portfolio = QPushButton("Обновить портфель")
@@ -859,6 +886,7 @@ class MainWindow(QMainWindow):
             self._set_status("Подключено. Проверьте реальные данные и выставляйте заявки.")
             self.reload_market_data()
             self.refresh_watch_quotes()
+            self._fill_missing_names()
             self.refresh_account()
             self.on_refresh_orders()
 
@@ -929,41 +957,70 @@ class MainWindow(QMainWindow):
         self.settings.set("timeframe", frame)
         if self.client.has_token:
             self.reload_market_data()
+            self._fill_missing_names()
 
     def _fill_missing_names(self) -> None:
-        """У бумаг без названия/лотности справочник запрашивается один раз."""
-        missing = [row for row in self.settings.watchlist
-                   if row["ticker"] not in self._meta_cache and not row.get("name")]
-        if not missing or not self.client.has_token:
+        """Подтянуть названия и лотность из справочника (одним запросом на пачку).
+
+        Раньше спрашивали по одной бумаге на каждый тикер и только если имя пустое,
+        поэтому в списке подолгу висели прочерки. Теперь справочник запрашивается
+        один раз на все тикеры, и известные имена обновляют строки без пересборки.
+        """
+        if not self.client.has_token:
+            return
+        rows = self.settings.watchlist
+        missing = [row["ticker"] for row in rows if not self._meta_cache.get(row["ticker"])]
+        if not missing:
             return
 
         def load():
-            found = {}
-            for row in missing[:6]:          # не больше 6 запросов за раз (лимит 10 RPS)
-                try:
-                    found[row["ticker"]] = self.client.instrument(row["ticker"], row["classCode"])
-                except BcsError:
-                    continue
-            return found
+            return self.client.instruments(missing)
 
-        def done(found: dict) -> None:
-            if not found:
+        def done(items: list) -> None:
+            if not items:
                 return
-            rows = self.settings.watchlist
-            for row in rows:
-                instrument = found.get(row["ticker"])
+            changed = False
+            by_ticker = {}
+            for item in items:
+                ticker = str(item.get("ticker") or "").upper()
+                if ticker:
+                    by_ticker[ticker] = item
+                    self._remember_instrument(ticker, item)
+            for row in self.settings.watchlist:
+                instrument = by_ticker.get(row["ticker"].upper())
                 if not instrument:
                     continue
-                self._remember_instrument(row["ticker"], instrument)
-                row["name"] = str(instrument.get("name") or instrument.get("shortName")
-                                  or row.get("name") or "")
-                row["lotSize"] = self._lot_cache.get(row["ticker"], 1)
-            self.settings.set_watchlist(rows)
-            self._rebuild_watchlist()
-            self.refresh_watch_quotes()
+                name = str(instrument.get("name") or instrument.get("shortName") or "")
+                lot = self._lot_cache.get(row["ticker"].upper(), 1)
+                if name and row.get("name") != name:
+                    # в списке обновляем только текст: пересборка сбивает выделение
+                    self._set_row_name(row["ticker"], name)
+                    row["name"] = name
+                    changed = True
+                if lot and row.get("lotSize") != lot:
+                    self._update_row_lot(row["ticker"], lot)
+                    row["lotSize"] = lot
+                    changed = True
+            if changed:
+                self.settings.set_watchlist(self.settings.watchlist)
+            if self.current_ticker.upper() in by_ticker:
+                instrument = by_ticker[self.current_ticker.upper()]
+                title = str(instrument.get("name") or instrument.get("shortName") or "")
+                if title:
+                    self.instrument_label.setText(title)
 
         self.runner.run("instrument_names", load, on_done=done, unique=True,
                         on_error=lambda e: None)
+
+    def _set_row_name(self, ticker: str, name: str) -> None:
+        for row in range(self.watch_table.rowCount()):
+            item = self.watch_table.item(row, 0)
+            if item and item.text().upper() == ticker.upper():
+                name_item = self.watch_table.item(row, 1)
+                if name_item is not None and name_item.text() != name:
+                    name_item.setText(name)
+                    name_item.setToolTip(name)
+                return
 
     def refresh_watch_quotes(self) -> None:
         rows = self.settings.watchlist
@@ -1029,6 +1086,30 @@ class MainWindow(QMainWindow):
 
     def _poll_feed(self) -> None:
         snapshot = self.feed.snapshot()
+        # Поток мог подняться, но первое сообщение ещё не пришло: подтягиваем REST-снимок,
+        # иначе на новом инструменте стакан и цена остаются пустыми.
+        if not snapshot.connected and self.client.has_token and not self._feed_rest_busy:
+            self._feed_rest_busy = True
+            ticker, klass = self.current_ticker, self.current_class
+
+            def load():
+                quote = self.client.quotes([(ticker, klass)])
+                book = self.client.order_book(ticker, klass)
+                return quote.get(ticker.upper()), book
+
+            def done(result) -> None:
+                self._feed_rest_busy = False
+                quote, book = result
+                if ticker != self.current_ticker:
+                    return
+                if quote:
+                    self._watch_quotes[ticker.upper()] = quote
+                    self._apply_quote(quote)
+                if book is not None and book.bids:
+                    self.book_widget.set_book(book)
+
+            self.runner.run("feed_rest", load, on_done=done, unique=True,
+                            on_error=lambda e: setattr(self, "_feed_rest_busy", False))
         if snapshot.quote:
             self._apply_quote(snapshot.quote)
             self.chart.update_last_price(snapshot.quote.last or snapshot.quote.mid)
@@ -1152,8 +1233,9 @@ class MainWindow(QMainWindow):
         self.change_label.setText("")
         self._set_bid_ask(0.0, 0.0)
         self.current_quote = None
-        # Уровни прошлой бумаги не переносим: иначе график растягивается, а заявка
-        # уходит по цене другого инструмента.
+        # Новая бумага — снова нужно подтвердить направление, а стоп/тейк старые
+        # не переносим: иначе заявка уходит по цене другого инструмента.
+        self._side_confirmed = False
         self._levels_reset_pending = True
         from ..widgets.candles import PriceLevels as ChartLevels
         self.chart.set_levels(ChartLevels())
@@ -1167,6 +1249,7 @@ class MainWindow(QMainWindow):
         self._recalc_order()
         if self.client.has_token:
             self.reload_market_data()
+            self._fill_missing_names()
 
     def _on_portfolio_double_clicked(self, row: int, _column: int) -> None:
         item = self.portfolio_table.item(row, 0)
@@ -1213,6 +1296,26 @@ class MainWindow(QMainWindow):
                         on_error=lambda e: self._set_status(f"{ticker}: {e}"))
 
     # ------------------------------------------------------------- заявка
+    def _set_order_side(self, side: Side) -> None:
+        """Переключить направление формы: пересчитать уровни и перекрасить подсказки."""
+        if side is self.order_side:
+            return
+        self.order_side = side
+        color = BUY if side is Side.BUY else SELL
+        self.side_chip.setText("ПОКУПКА" if side is Side.BUY else "ПРОДАЖА")
+        self.side_chip.setStyleSheet(
+            f"QLabel#SideChip{{color:{color}; border:1px solid {color};"
+            f"border-radius:5px; padding:2px 8px; font-weight:700; font-size:11px;}}")
+        self.buy_button.setObjectName("BuyButtonActive" if side is Side.BUY else "BuyButton")
+        self.sell_button.setObjectName("SellButtonActive" if side is Side.SELL else "SellButton")
+        for button in (self.buy_button, self.sell_button):
+            button.style().unpolish(button)
+            button.style().polish(button)
+        # Стоп и тейк считаем заново под новое направление от той же цены.
+        self._apply_pct_levels()
+        self._update_levels()
+        self._recalc_order()
+
     def _order_side_price(self, side: Side) -> float:
         quote = self.current_quote
         if not self.limit_radio.isChecked():
@@ -1228,9 +1331,9 @@ class MainWindow(QMainWindow):
         self._recalc_order()
 
     def _apply_points_levels(self) -> None:
-        """SL/TP задаются в пунктах: цена ± пункты (шаг цены инструмента)."""
-        side = Side.BUY
-        entry = self.price_spin.value() or self._order_side_price(Side.BUY)
+        """SL/TP в пунктах: для покупки стоп ниже входа, для продажи — выше."""
+        side = self.order_side
+        entry = self.price_spin.value() or self._order_side_price(side)
         if entry <= 0:
             return
         step = max(self.tick_size, 1e-9)
@@ -1262,8 +1365,8 @@ class MainWindow(QMainWindow):
             widget.blockSignals(False)
 
     def _apply_pct_levels(self) -> None:
-        side = Side.BUY
-        entry = self.price_spin.value() or self._order_side_price(Side.BUY)
+        side = self.order_side
+        entry = self.price_spin.value() or self._order_side_price(side)
         if entry <= 0:
             return
         stop, take = levels_from_percent(side, entry, self.stop_pct_spin.value(),
@@ -1278,10 +1381,12 @@ class MainWindow(QMainWindow):
 
     def _update_levels(self) -> None:
         from ..widgets.candles import PriceLevels as ChartLevels
+        entry = self.price_spin.value() or (self.current_quote.mid if self.current_quote else 0.0)
         self.chart.set_levels(ChartLevels(
-            entry=self.price_spin.value() or None,
+            entry=entry or None,
             stop=self.stop_spin.value() or None,
             take=self.take_spin.value() or None,
+            side=self.order_side.value,
         ))
 
     def _on_book_price_clicked(self, price: float) -> None:
@@ -1290,6 +1395,15 @@ class MainWindow(QMainWindow):
         self._update_levels()
 
     def _recalc_order(self) -> None:
+        # Пересчёт сводки меняет поля формы — это не действие пользователя,
+        # сторону заявки трогать нельзя.
+        self.lots_spin.blockSignals(True)
+        try:
+            self._recalc_order_inner()
+        finally:
+            self.lots_spin.blockSignals(False)
+
+    def _recalc_order_inner(self) -> None:
         lots = self.lots_spin.value()
         price = self.price_spin.value() or (self.current_quote.mid if self.current_quote else 0.0)
         lot_size = max(self.current_lot, 1)
@@ -1302,6 +1416,7 @@ class MainWindow(QMainWindow):
         risk_points = abs(price - stop) if stop and price else 0.0
         reward_points = abs(take - price) if take and price else 0.0
         parts = [
+            f"{'покупка' if self.order_side is Side.BUY else 'продажа'}",
             f"{quantity} шт",
             f"{_fmt_money(cost)} ₽",
         ]
@@ -1334,6 +1449,19 @@ class MainWindow(QMainWindow):
                                 "Токен выпущен с правом «только чтение» — торговля недоступна.\n"
                                 "Подключитесь с токеном «для торговли и чтения».")
             return
+        if self.order_side is not side:
+            # Первый клик по кнопке не отправляет заявку: сначала показываем, как
+            # выглядят стоп и тейк именно для этого направления.
+            self._set_order_side(side)
+            self._side_confirmed = False
+        if not self._side_confirmed:
+            # Первый клик: показываем уровни и просим подтвердить второй раз.
+            self._side_confirmed = True
+            self._set_status(
+                f"{side.title} {self.current_ticker}: стоп {_fmt_price(self.stop_spin.value())}, "
+                f"тейк {_fmt_price(self.take_spin.value())}. Нажмите кнопку ещё раз, "
+                "чтобы выставить заявку.")
+            return
         lots = self.lots_spin.value()
         lot_size = max(self.current_lot, 1)
         quantity = lots * lot_size
@@ -1365,6 +1493,12 @@ class MainWindow(QMainWindow):
         if quantity <= 0:
             QMessageBox.warning(self, "Количество", "Количество должно быть больше нуля.")
             return
+        # Проверяем, что на счёте есть бумага (для продажи) или деньги (для покупки):
+        # иначе биржа отклонит заявку, и человек не поймёт почему.
+        ok_deal, why = self._check_deal_possible(side, quantity, price)
+        if not ok_deal:
+            QMessageBox.warning(self, f"Нельзя {side.title.lower()} {self.current_ticker}", why)
+            return
         cost = price * quantity
         summary = (
             f"<b>{side.title.upper()}</b> {self.current_ticker} ({self.current_class})<br>"
@@ -1373,9 +1507,11 @@ class MainWindow(QMainWindow):
             f"Сумма: <b>{_fmt_money(cost)} ₽</b>"
         )
         if stop:
-            summary += f"<br>Стоп-лосс: {_fmt_price(stop)} ({_fmt_money(abs(price - stop) * quantity)} ₽ риска)"
+            summary += (f"<br>Стоп-лосс: {_fmt_price(stop)} "
+                        f"({_fmt_level(abs(price - stop))} п. · {_fmt_money(abs(price - stop) * quantity)} ₽ риска)")
         if take:
-            summary += f"<br>Тейк-профит: {_fmt_price(take)}"
+            summary += (f"<br>Тейк-профит: {_fmt_price(take)} "
+                        f"({_fmt_level(abs(take - price))} п. · {_fmt_money(abs(take - price) * quantity)} ₽)")
         if self.settings.get("confirmOrders", True):
             answer = QMessageBox.question(
                 self, "Подтверждение заявки",
@@ -1406,45 +1542,120 @@ class MainWindow(QMainWindow):
         def done(report) -> None:
             self.buy_button.setEnabled(True)
             self.sell_button.setEnabled(True)
-            fill_price = report.average_price or (report.price if limit else price)
-            status_text = _status_text(report.status)
-            trade = Trade(
-                ticker=ticker, class_code=klass, side=side, lots=lots, lot_size=lot_size,
-                entry_price=fill_price or price, stop_price=stop, take_price=take,
-                client_order_id=report.client_order_id,
-                status=TradeStatus.ACTIVE if report.filled_quantity or order_type == 1 else TradeStatus.NEW,
-                message=status_text,
-            )
-            if not report.filled_quantity and order_type == 2:
-                trade.status = TradeStatus.NEW
-            self.trades.add(trade)
-            fallback = getattr(self.client, "_sync_order_fallback_error", None)
-            detail = f"{status_text}; stop={stop}; take={take}"
-            if fallback:
-                # честно пишем, если /orders/sync отказал и заявка ушла другим путём
-                detail += f"; /orders/sync: {fallback}"
-            self.log.log("order", ticker=ticker, side=side.title, quantity=quantity,
-                         price=price, detail=detail, payload=report.raw)
-            self._refresh_trades_table()
-            self.account_label.setText(self.account_label.text())
-            self._set_status(f"Заявка {side.title.lower()} {ticker}: {status_text}")
-            self.on_refresh_orders()
-            self.refresh_account()
-            if stop or take:
-                QMessageBox.information(
-                    self, "Заявка выставлена",
-                    f"{side.title} {ticker}: {status_text}.\n\n"
-                    "Стоп-лосс и тейк-профит взяты под контроль роботом, пока приложение открыто.")
+            status = str(report.status)
+            filled = report.filled_quantity or 0
+            status_text = describe_status(status)
+            # Раньше любое «не пустое» считалось работой, поэтому отклонённая заявка
+            # висела в журнале как «в работе» со стопом 0. Теперь статус честный.
+            if status in {"1", "4"}:
+                self._log_order_failure(ticker, side, quantity, price, stop, take, report, status_text)
+                self._set_status(f"Заявка {side.title.lower()} {ticker}: {status_text}")
+                QMessageBox.critical(
+                    self, "Заявка отклонена",
+                    f"Брокер не принял заявку ({status_text}).\n\n"
+                    f"Код ответа: {status or 'пусто'}.\n"
+                    "Чаще всего это значит: нет бумаги на счёте для продажи, не хватает "
+                    "денег на покупку, истекла сессия торгов или цена вне коридора биржи.\n\n"
+                    "Проверьте вкладку «Портфель» и повторите заявку.")
+                self.on_refresh_orders()
+                self.refresh_account()
+                return
+            if filled or status in {"2", "3", "0", "5", "10", "11"}:
+                fill_price = report.average_price or (report.price if limit else price)
+                trade_status = TradeStatus.ACTIVE if filled else TradeStatus.NEW
+                trade = Trade(
+                    ticker=ticker, class_code=klass, side=side, lots=lots, lot_size=lot_size,
+                    entry_price=fill_price or price, stop_price=stop, take_price=take,
+                    client_order_id=report.client_order_id, status=trade_status,
+                    message=status_text, account=", ".join(self.portfolio.accounts) if self.portfolio else "",
+                    portfolio_position=self._portfolio_quantity(ticker, side, quantity),
+                    portfolio_settled=filled > 0,
+                )
+                self.trades.add(trade)
+                fallback = getattr(self.client, "_sync_order_fallback_error", None)
+                detail = f"{status_text}; стоп={stop}; тейк={take}"
+                if fallback:
+                    detail += f"; /orders/sync: {fallback}"
+                self.log.log("order", ticker=ticker, side=side.title, quantity=quantity,
+                             price=price, detail=detail, payload=report.raw)
+                self._refresh_trades_table()
+                self._set_status(f"Заявка {side.title.lower()} {ticker}: {status_text}")
+                self.on_refresh_orders()
+                self.refresh_account()
+                if stop or take:
+                    QMessageBox.information(
+                        self, "Заявка принята",
+                        f"{side.title} {ticker}: {status_text}.\n\n"
+                        f"Стоп {_fmt_price(stop)}, тейк {_fmt_price(take)}.\n"
+                        "Робот держит их под контролем, пока приложение открыто.")
+                return
+            self._log_order_failure(ticker, side, quantity, price, stop, take, report, status_text)
 
         def failed(error: str) -> None:
             self.buy_button.setEnabled(True)
             self.sell_button.setEnabled(True)
             self.log.log("order_error", ticker=ticker, side=side.title, quantity=quantity,
                          price=price, detail=error)
+            rejected = Trade(
+                ticker=ticker, class_code=klass, side=side, lots=lots, lot_size=lot_size,
+                entry_price=price, stop_price=stop, take_price=take,
+                status=TradeStatus.REJECTED, message=error,
+                account=", ".join(self.portfolio.accounts) if self.portfolio else "",
+                portfolio_position=self._portfolio_quantity(ticker),
+            )
+            self.trades.add(rejected)
+            self._refresh_trades_table()
             self._set_status("Заявка не выставлена: " + error)
             QMessageBox.critical(self, "Заявка не выставлена", error)
 
         self.runner.run("order", send, on_done=done, on_error=failed)
+
+    def _check_deal_possible(self, side: Side, quantity: int, price: float) -> tuple[bool, str]:
+        """Проверка «есть ли чем торговать» по данным счёта (без сети).
+
+        Если портфель ещё не загружен — подтягиваем его синхронно, но не дольше
+        пары секунд: лучше подождать, чем отправить заведомо отклоняемую заявку.
+        """
+        if self.portfolio is None and self.client.has_token:
+            try:
+                self.portfolio = self.client.portfolio()
+            except BcsError:
+                self.portfolio = None
+        portfolio = self.portfolio
+        if portfolio is None:
+            return True, ""     # данных нет — не мешаем торговать
+        positions = {p.ticker.upper(): p.quantity for p in portfolio.positions}
+        return check_side_affordable(side, self.current_ticker, quantity, positions,
+                                     portfolio.cash_free, price)
+
+    def _portfolio_quantity(self, ticker: str, side: Optional[Side] = None,
+                            quantity: int = 0) -> float:
+        """Сколько штук бумаги было на счёте до этой заявки.
+
+        Для продажи вычитаем проданное только после исполнения, поэтому при
+        постановке берём текущее количество как «было».
+        """
+        if not self.portfolio:
+            return 0.0
+        for position in self.portfolio.positions:
+            if position.ticker.upper() == ticker.upper():
+                return position.quantity
+        return 0.0
+
+    def _log_order_failure(self, ticker: str, side: Side, quantity: int, price: float,
+                           stop: Optional[float], take: Optional[float], report, text: str) -> None:
+        """Отказ брокера: сделка остаётся в журнале как отклонённая, с уровнями на месте."""
+        self.log.log("order_rejected", ticker=ticker, side=side.title, quantity=quantity,
+                     price=price, detail=text, payload=getattr(report, "raw", None))
+        self.trades.add(Trade(
+            ticker=ticker, class_code=self.current_class, side=side, lots=max(quantity // max(self.current_lot, 1), 1),
+            lot_size=max(self.current_lot, 1), entry_price=report.average_price or price,
+            stop_price=stop, take_price=take, status=TradeStatus.REJECTED, message=text,
+            client_order_id=report.client_order_id,
+            account=", ".join(self.portfolio.accounts) if self.portfolio else "",
+            portfolio_position=self._portfolio_quantity(ticker),
+        ))
+        self._refresh_trades_table()
 
     # --------------------------------------------------------- робот SL/TP
     def _check_robot_exits(self, quote: Optional[Quote]) -> None:
@@ -1457,42 +1668,70 @@ class MainWindow(QMainWindow):
             self._close_trade(signal, market=True)
 
     def _close_trade(self, signal: ExitSignal, market: bool = True) -> None:
+        """Закрыть реальную позицию встречной рыночной заявкой.
+
+        Закрываем только то, что действительно исполнено (статус «в работе»):
+        иначе на счёт уходила встречная заявка по сделке, которой нет.
+        """
         trade = signal.trade
         if trade.status is not TradeStatus.ACTIVE:
             return
         # Защита от повторных срабатываний: помечаем сразу
         trade.status = TradeStatus.CLOSED
         trade.exit_reason = signal.reason
-        self._set_status(f"Робот закрывает {trade.ticker} по {signal.reason}…")
+        trade.exit_price = None
+        self._set_status(f"Закрываю {trade.ticker} по {signal.reason}…")
 
         def send():
             return self.client.place_order(
                 ticker=trade.ticker, class_code=trade.class_code,
-                side=int(trade.side.opposite.bcs_code), order_type=1,
+                side=int(trade.exit_side().bcs_code), order_type=1,
                 quantity=trade.quantity, sync=True,
             )
 
         def done(report) -> None:
-            trade.exit_price = report.average_price or signal.price or (self.current_quote.mid if self.current_quote else None)
+            status = str(report.status)
+            if status in {"1", "4"}:
+                # встречная заявка отклонена — позиция на счёте осталась!
+                trade.status = TradeStatus.ACTIVE
+                trade.exit_reason = ""
+                self._refresh_trades_table()
+                self.log.log("exit_rejected", ticker=trade.ticker, side=trade.exit_side().title,
+                             quantity=trade.quantity, detail=describe_status(status),
+                             payload=report.raw)
+                QMessageBox.critical(
+                    self, "Позиция не закрыта",
+                    f"{trade.ticker}: брокер отклонил встречную заявку "
+                    f"({describe_status(status)}).\n\nПозиция всё ещё на счёте — "
+                    "закройте её вручную или проверьте портфель.")
+                return
+            trade.exit_price = (report.average_price or signal.price
+                                or (self.current_quote.mid if self.current_quote else trade.entry_price))
+            trade.status = TradeStatus.CLOSED
             self._refresh_trades_table()
-            self.log.log("robot_exit", ticker=trade.ticker, side=trade.side.opposite.title,
+            self.log.log("robot_exit", ticker=trade.ticker, side=trade.exit_side().title,
                          quantity=trade.quantity, price=trade.exit_price or 0.0,
                          detail=signal.reason, payload=report.raw)
             pnl = trade.pnl
             QMessageBox.information(
-                self, "Позиция закрыта роботом",
-                f"{trade.ticker}: сработал {signal.reason}.\n"
-                f"Выход по {_fmt_price(trade.exit_price or 0)}.\n"
-                f"Результат: {_fmt_money(pnl or 0)} ₽")
-            self._refresh_trades_table()
+                self, "Позиция закрыта",
+                f"{trade.ticker}: {signal.reason}.\n"
+                f"Вход {_fmt_price(trade.entry_price or 0)} → выход {_fmt_price(trade.exit_price or 0)}.\n"
+                f"Результат: {_fmt_level(trade.pnl_points() or 0)} п. · {_fmt_money(pnl or 0)} ₽")
+            self._set_status(
+                f"{trade.ticker}: позиция закрыта по «{signal.reason}», "
+                f"результат {_fmt_level(trade.pnl_points() or 0)} п.")
             self.on_refresh_orders()
+            self.refresh_account()
 
         def failed(error: str) -> None:
             trade.status = TradeStatus.ACTIVE
-            self.log.log("robot_exit_error", ticker=trade.ticker, side=trade.side.opposite.title,
+            self._refresh_trades_table()
+            self.log.log("robot_exit_error", ticker=trade.ticker, side=trade.exit_side().title,
                          quantity=trade.quantity, detail=error)
             QMessageBox.critical(self, "Не удалось закрыть позицию",
-                                 f"{trade.ticker}: {error}\n\nЗакройте позицию вручную.")
+                                 f"{trade.ticker}: {error}\n\nПозиция осталась на счёте — "
+                                 "закройте её вручную.")
 
         self.runner.run("robot_exit", send, on_done=done, on_error=failed)
 
@@ -1506,7 +1745,10 @@ class MainWindow(QMainWindow):
         if trade is None:
             return
         if trade.status is not TradeStatus.ACTIVE:
-            QMessageBox.information(self, "Позиции", "Эта позиция уже закрыта или не исполнена.")
+            QMessageBox.information(
+                self, "Позиции",
+                f"Сделка в статусе «{trade.status.value}» — закрывать нечего.\n"
+                "Закрыть можно только исполненную позицию («в работе»).")
             return
         answer = QMessageBox.question(
             self, "Закрытие позиции",
@@ -1534,7 +1776,7 @@ class MainWindow(QMainWindow):
                     "Покупка" if str(order.side) == "1" else "Продажа",
                     str(order.order_quantity),
                     _fmt_price(order.average_price or order.price),
-                    _status_text(order.status),
+                    describe_status(order.status),
                     order.client_order_id,
                 ]
                 for col, value in enumerate(values):
@@ -1558,16 +1800,24 @@ class MainWindow(QMainWindow):
             if order is None:
                 continue
             filled = order.filled_quantity or 0
+            status = str(order.status)
             if trade.status is TradeStatus.NEW and filled > 0:
                 trade.status = TradeStatus.ACTIVE
                 trade.entry_price = order.average_price or trade.entry_price
-                trade.message = _status_text(order.status)
+                trade.message = describe_status(status)
+                trade.portfolio_settled = True
                 changed = True
                 self.log.log("fill", ticker=trade.ticker, side=trade.side.title,
                              quantity=filled, price=trade.entry_price,
                              detail="заявка исполнена, SL/TP взяты под контроль")
-            elif trade.status is TradeStatus.NEW and str(order.status) == "3":
+            elif trade.status is TradeStatus.NEW and status == "1":
+                # отменена брокером/биржей, пока ждала исполнения
                 trade.status = TradeStatus.CANCELLED
+                trade.message = describe_status(status)
+                changed = True
+            elif trade.status is TradeStatus.NEW and status in {"2", "11"} and not filled:
+                trade.status = TradeStatus.ACTIVE
+                trade.message = describe_status(status)
                 changed = True
         if changed:
             self._refresh_trades_table()
@@ -1615,6 +1865,7 @@ class MainWindow(QMainWindow):
 
     def _apply_portfolio(self, portfolio: Portfolio) -> None:
         self.portfolio = portfolio
+        self._reconcile_trades(portfolio)
         cash = portfolio.cash_free or portfolio.cash_total
         pnl = portfolio.pnl_rub
         # «всего» = свободные деньги + заблокированные + бумаги; cash_total уже включает
@@ -1642,8 +1893,7 @@ class MainWindow(QMainWindow):
             f"P&L {pnl:+,.0f} ₽")
         self.portfolio_summary.setToolTip(
             f"Позиций: {len(portfolio.positions)} · заблокировано {_fmt_money(portfolio.cash_blocked)} ₽")
-        # сводка может стать двухстрочной — пересчитать минимальную высоту
-        self.portfolio_summary.setMinimumHeight(0)
+        # сводка двухстрочная (счёт + деньги + бумаги) — место под две строки
         self.portfolio_summary.adjustSize()
         self.portfolio_summary.setStyleSheet(
             f"color:{BUY if pnl >= 0 else SELL};" if portfolio.positions else "")
@@ -1682,11 +1932,58 @@ class MainWindow(QMainWindow):
         finally:
             table.setUpdatesEnabled(True)
 
+    # --------------------------------------------- сверка сделок с портфелем
+    def _reconcile_trades(self, portfolio: Portfolio) -> None:
+        """Сверить сделки робота с реальными бумагами на счёте.
+
+        Смысл: журнал не должен показывать закрытую позицию, если бумага всё ещё
+        лежит на счёте, и наоборот. Если бумага по сделке на счёте есть, а робот
+        считал её незакрытой — значит исполнение не заметили (перезапуск, сбой
+        связи), и позицию надо взять под контроль, а не бросать без стопа.
+        """
+        holdings = {p.ticker.upper(): p.quantity for p in portfolio.positions}
+        changed = False
+        for trade in self.trades.active():
+            have = holdings.get(trade.ticker.upper(), 0.0)
+            expected = trade.quantity if trade.status is TradeStatus.ACTIVE else 0
+            if trade.status is TradeStatus.NEW and have > 0 and not trade.portfolio_settled:
+                # заявка на самом деле исполнилась (узнали по портфелю)
+                trade.status = TradeStatus.ACTIVE
+                trade.portfolio_settled = True
+                trade.message = "исполнена (подтверждено портфелем)"
+                trade.portfolio_settled = True
+                changed = True
+                self.log.log("fill_from_portfolio", ticker=trade.ticker, side=trade.side.title,
+                             quantity=trade.quantity, price=trade.entry_price,
+                             detail="позиция найдена в портфеле, SL/TP взяты под контроль")
+                continue
+            if (trade.status is TradeStatus.ACTIVE and expected and trade.portfolio_settled
+                    and have < expected):
+                trade.warning = (
+                    f"на счёте {have:.0f} шт вместо {expected} шт — позиция могла быть "
+                    "закрыта вне робота")
+        if changed:
+            self._refresh_trades_table()
+            self._refresh_positions_table()
+
+    def _refresh_positions_table(self) -> None:
+        """Строка «Позиции робота» на вкладке портфеля: что открыто и где стоп."""
+        rows = self.trades.positions()
+        if hasattr(self, "positions_label"):
+            if rows:
+                self.positions_label.setText(
+                    "В работе: " + ", ".join(
+                        f"{t.ticker} {t.lots} лот, стоп {_fmt_price(t.stop)}, "
+                        f"тейк {_fmt_price(t.take)}" for t in rows))
+            else:
+                self.positions_label.setText("Открытых позиций робота нет.")
+
     # ------------------------------------------------------- позиции робота
     def _refresh_trades_table(self) -> None:
         rows = list(reversed(self.trades.trades))
         if hasattr(self, "journal_hint"):
             self.journal_hint.setVisible(not rows)
+        self._refresh_positions_table()
         self.trades_table.setRowCount(len(rows))
         for row, trade in enumerate(rows):
             pnl = trade.pnl
@@ -1696,11 +1993,11 @@ class MainWindow(QMainWindow):
                 trade.side.title,
                 str(trade.lots),
                 _fmt_price(trade.entry_price),
-                _fmt_price(trade.stop_price) if trade.stop_price else "—",
-                _fmt_price(trade.take_price) if trade.take_price else "—",
-                f"{trade.status.value}" + (f" ({trade.exit_reason})" if trade.exit_reason else ""),
-                _fmt_level(trade.risk_points),
-                _fmt_level(trade.reward_points),
+                _fmt_price(trade.stop) if trade.stop else "—",
+                _fmt_price(trade.take) if trade.take else "—",
+                _trade_status_text(trade),
+                _fmt_level(_risk_points(trade)),
+                _fmt_level(_reward_points(trade)),
                 _fmt_money(pnl) if pnl is not None else "—",
                 _fmt_level(trade.pnl_points()) if trade.pnl_points() is not None else "—",
             ]
@@ -1732,19 +2029,6 @@ def _card_title(text: str) -> QLabel:
     return label
 
 
-def _status_text(status: str) -> str:
-    mapping = {
-        "0": "новая",
-        "1": "частично исполнена",
-        "2": "исполнена",
-        "3": "отменена",
-        "5": "заменена",
-        "10": "ожидает подтверждения",
-        "11": "исполнена",
-    }
-    return mapping.get(str(status), str(status) or "—")
-
-
 def _fmt_price(value: Optional[float]) -> str:
     if not value:
         return "—"
@@ -1759,6 +2043,35 @@ def _elide(label: QLabel, text: str) -> str:
     if width <= 0:
         return text
     return label.fontMetrics().elidedText(text, Qt.ElideRight, max(width - 4, 24))
+
+
+def _risk_points(trade: Trade) -> float:
+    """Риск сделки в пунктах — по стопу, который был задан при входе."""
+    stop = trade.stop
+    if not stop or not trade.entry_price:
+        return 0.0
+    return abs(trade.entry_price - stop)
+
+
+def _reward_points(trade: Trade) -> float:
+    take = trade.take
+    if not take or not trade.entry_price:
+        return 0.0
+    return abs(take - trade.entry_price)
+
+
+def _trade_status_text(trade: Trade) -> str:
+    """Статус сделки для журнала: словами + причина выхода/расхождение."""
+    text = trade.status.value
+    if getattr(trade, "warning", ""):
+        text += " ⚠"
+    if getattr(trade, "warning", ""):
+        text += f" ({trade.warning})"
+    if trade.exit_reason:
+        text += f" ({trade.exit_reason})"
+    if trade.status is TradeStatus.REJECTED and trade.message:
+        text += f": {trade.message}"
+    return text
 
 
 def _fmt_level(value: Optional[float]) -> str:

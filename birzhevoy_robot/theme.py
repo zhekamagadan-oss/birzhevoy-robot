@@ -96,6 +96,15 @@ QPushButton#SellButton {{
     background-color: {SELL}; color: #2a0507; border: none; font-weight: 700;
 }}
 QPushButton#SellButton:disabled {{ background-color: #3d1b22; color: #a38188; }}
+/* направление, выбранное сейчас: активная кнопка ярче, вторая приглушена */
+QPushButton#BuyButtonActive {{
+    background-color: {BUY}; color: #06220f; border: 2px solid #7ef0bd; border-radius: 6px;
+    font-weight: 800;
+}}
+QPushButton#SellButtonActive {{
+    background-color: {SELL}; color: #2a0507; border: 2px solid #ff9aa7; border-radius: 6px;
+    font-weight: 800;
+}}
 QPushButton#Primary {{
     background-color: {ACCENT}; color: #ffffff; border: none; font-weight: 600;
 }}

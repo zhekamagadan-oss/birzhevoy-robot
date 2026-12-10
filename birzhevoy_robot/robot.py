@@ -33,11 +33,16 @@ class Side(str, Enum):
 
 
 class TradeStatus(str, Enum):
-    NEW = "новая"
+    NEW = "ждёт исполнения"
     ACTIVE = "в работе"
     CLOSED = "закрыта"
     REJECTED = "отклонена"
     CANCELLED = "отменена"
+
+    @property
+    def is_position(self) -> bool:
+        """Сделка, которая реально держит позицию на счёте."""
+        return self is TradeStatus.ACTIVE
 
 
 @dataclass
@@ -56,6 +61,21 @@ class Trade:
     exit_price: Optional[float] = None
     exit_reason: str = ""
     message: str = ""
+    # --- снимок уровней на момент постановки, чтобы журнал не менялся задним числом
+    stop_price_at_entry: Optional[float] = None
+    take_price_at_entry: Optional[float] = None
+    # --- связь с реальным портфелем
+    account: str = ""
+    portfolio_position: float = 0.0     # сколько штук этой бумаги было на счёте при входе
+    portfolio_settled: bool = False     # позиция уже подтверждена ответом /portfolio
+    warning: str = ""                   # расхождение с реальным портфелем, если есть
+    opened_at_confirmed: bool = False    # исполнение подтверждено портфелем
+
+    def __post_init__(self) -> None:
+        if self.stop_price_at_entry is None:
+            self.stop_price_at_entry = self.stop_price
+        if self.take_price_at_entry is None:
+            self.take_price_at_entry = self.take_price
 
     @property
     def quantity(self) -> int:
@@ -72,37 +92,48 @@ class Trade:
 
     @property
     def risk_money(self) -> float:
-        if not self.stop_price:
+        if not self.stop:
             return 0.0
-        return abs(self.entry_price - self.stop_price) * self.quantity
+        return abs(self.entry_price - self.stop) * self.quantity
+
+    @property
+    def stop(self) -> Optional[float]:
+        """Стоп, который был задан при постановке (не меняется задним числом)."""
+        return self.stop_price_at_entry if self.stop_price_at_entry is not None else self.stop_price
+
+    @property
+    def take(self) -> Optional[float]:
+        return self.take_price_at_entry if self.take_price_at_entry is not None else self.take_price
 
     @property
     def reward_money(self) -> float:
-        if not self.take_price:
+        if not self.take:
             return 0.0
-        return abs(self.take_price - self.entry_price) * self.quantity
+        return abs(self.take - self.entry_price) * self.quantity
 
     @property
     def rr(self) -> Optional[float]:
-        if not self.stop_price or not self.take_price:
+        if not self.stop or not self.take:
             return None
-        risk = abs(self.entry_price - self.stop_price)
-        reward = abs(self.take_price - self.entry_price)
+        risk = abs(self.entry_price - self.stop)
+        reward = abs(self.take - self.entry_price)
         return reward / risk if risk else None
 
     @property
     def risk_points(self) -> float:
         """Риск в пунктах цены: |вход − стоп| (пункт = шаг цены инструмента)."""
-        if not self.stop_price or not self.entry_price:
+        stop = self.stop
+        if not stop or not self.entry_price:
             return 0.0
-        return abs(self.entry_price - self.stop_price)
+        return abs(self.entry_price - stop)
 
     @property
     def reward_points(self) -> float:
         """Потенциальная прибыль в пунктах: |тейк − вход|."""
-        if not self.take_price or not self.entry_price:
+        take = self.take
+        if not take or not self.entry_price:
             return 0.0
-        return abs(self.take_price - self.entry_price)
+        return abs(take - self.entry_price)
 
     def pnl_points(self, step: float = 0.0) -> Optional[float]:
         """Результат сделки в пунктах (без комиссии)."""
@@ -110,6 +141,15 @@ class Trade:
             return None
         direction = 1 if self.side is Side.BUY else -1
         return (self.exit_price - self.entry_price) * direction
+
+    @property
+    def position_quantity(self) -> float:
+        """Сколько штук эта сделка открыла на счёте (знак: + покупка, − продажа)."""
+        size = self.quantity
+        return size if self.side is Side.BUY else -size
+
+    def exit_side(self) -> Side:
+        return self.side.opposite
 
     @property
     def pnl(self) -> Optional[float]:
@@ -179,7 +219,24 @@ class TradeBook:
         return trade
 
     def active(self) -> list[Trade]:
+        """Все незавершённые сделки (ждут исполнения и уже в работе)."""
         return [t for t in self.trades if t.status in (TradeStatus.NEW, TradeStatus.ACTIVE)]
+
+    def positions(self) -> list[Trade]:
+        """Только реально открытые позиции — по ним работает робот и показывается P&L."""
+        return [t for t in self.trades if t.status is TradeStatus.ACTIVE]
+
+    def position_size(self, ticker: str) -> float:
+        """Суммарная позиция робота по бумаге в штуках (+ покупки, − продажи)."""
+        total = 0.0
+        for trade in self.positions():
+            if trade.ticker == ticker:
+                total += trade.position_quantity
+        return total
+
+    def remove(self, trade: Trade) -> None:
+        if trade in self.trades:
+            self.trades.remove(trade)
 
     def find(self, client_order_id: str) -> Optional[Trade]:
         for trade in self.trades:
@@ -224,3 +281,47 @@ class TradeBook:
 
 def order_cost(price: float, lots: int, lot_size: int) -> float:
     return price * max(lots, 1) * max(lot_size, 1)
+
+
+def check_side_affordable(side: Side, ticker: str, quantity: int,
+                          portfolio_positions: dict[str, float],
+                          cash_free: float, price: float) -> tuple[bool, str]:
+    """Можно ли выполнить заявку на этом счёте.
+
+    Продажа без бумаги на счёте и покупка без денег — самая частая причина
+    «заявка отклонена»: БКС отвечает 422, а человек не понимает, почему.
+    Лучше сказать об этом до отправки, чем получить отказ биржи.
+    Проверка не блокирует торговлю, если данные портфеля ещё не загружены.
+    """
+    have = portfolio_positions.get(ticker.upper(), 0.0)
+    if side is Side.SELL:
+        if quantity <= 0:
+            return False, "Количество должно быть больше нуля."
+        if have <= 0:
+            return False, (f"На счёте нет бумаг {ticker} — продавать нечего. "
+                           "Продажа без позиции на этом счёте отклоняется брокером.")
+        if quantity > have:
+            return False, (f"На счёте {have:.0f} шт {ticker}, а в заявке {quantity} шт. "
+                           "Уменьшите количество или докупите бумагу.")
+    else:
+        if price <= 0:
+            return False, "Не известна цена — не могу посчитать сумму покупки."
+        cost = price * quantity
+        if cash_free and cost > cash_free + 0.5:
+            return False, (f"Не хватает денег: нужно {cost:.2f} ₽, свободно "
+                           f"{cash_free:.2f} ₽. Уменьшите количество лотов.")
+    return True, ""
+
+
+def describe_status(status: str) -> str:
+    """Статус заявки BCS человеческим языком (1 отменена, 2 исполнена, 3 активна)."""
+    return {
+        "1": "отменена",
+        "2": "исполнена",
+        "3": "активна (в стакане)",
+        "4": "исполнена частично",
+        "0": "новая",
+        "5": "заменена",
+        "10": "ожидает подтверждения",
+        "11": "исполнена",
+    }.get(str(status), str(status) or "статус неизвестен")
