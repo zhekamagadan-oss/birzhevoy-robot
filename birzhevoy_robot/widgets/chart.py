@@ -263,5 +263,5 @@ class TapeWidget(QWidget):
             painter.setPen(QPen(QColor(theme.TEXT_DIM)))
             painter.drawText(QRectF(66, y, 32, 15), Qt.AlignRight, quantity)
             if self.width() >= 190:
-                painter.drawText(QRectF(102, y, 58, 15), Qt.AlignLeft, time_text)
+                painter.drawText(QRectF(102, y, 74, 15), Qt.AlignLeft, time_text)
             y += 15

@@ -43,6 +43,15 @@ class TestSettings(TestCase):
         self.assertEqual(settings.ticker, "SBER")
         self.assertTrue(settings.watchlist)
 
+    def test_token_from_environment_wins(self) -> None:
+        """Токен можно передать окружением — тогда на диск он не попадает."""
+        import os
+        from unittest import mock
+        save_settings(Settings(refresh_token=""), self.path)
+        with mock.patch.dict(os.environ, {"BIRZHEVOY_TOKEN": "from-env"}):
+            self.assertEqual(load_settings(self.path).refresh_token, "from-env")
+        self.assertEqual(load_settings(self.path).refresh_token, "")
+
     def test_no_temp_files_left(self) -> None:
         save_settings(Settings(), self.path)
         leftovers = list(pathlib.Path(self.tmp.name).glob("*.tmp"))

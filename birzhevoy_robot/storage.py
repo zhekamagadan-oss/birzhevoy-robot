@@ -71,6 +71,14 @@ class Settings:
 
 def load_settings(path: Path | None = None) -> Settings:
     path = path or config.SETTINGS_FILE
+    settings = _read(path)
+    token = os.environ.get("BIRZHEVOY_TOKEN", "").strip()
+    if token:                     # токен можно передать окружением, не сохраняя на диск
+        settings.refresh_token = token
+    return settings
+
+
+def _read(path: Path) -> Settings:
     try:
         with open(path, "r", encoding="utf-8") as handle:
             return Settings.from_dict(json.load(handle))

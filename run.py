@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Запуск «Биржевого робота»:  python3 run.py  (или ./birzhevoy-robot)"""
+"""Запуск «Биржевого робота».
+
+    ./birzhevoy-robot              обычный запуск (реальный счёт БКС)
+    ./birzhevoy-robot --demo       демо-режим: мок-счёт, отдельный журнал, ничего не уходит на биржу
+"""
 
 import sys
 from pathlib import Path
@@ -20,4 +24,4 @@ except ImportError as exc:
     raise
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))

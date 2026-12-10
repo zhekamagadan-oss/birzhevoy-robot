@@ -14,23 +14,37 @@ APP_VERSION = "2.0.0"
 
 # --- BCS Trade API -----------------------------------------------------------
 # BIRZHEVOY_API_BASE переопределяется для локального мока (tools/mock_api.py).
-BASE_URL = os.environ.get("BIRZHEVOY_API_BASE", "https://be.broker.ru").rstrip("/")
-
-TOKEN_URL = f"{BASE_URL}/trade-api-keycloak/realms/tradeapi/protocol/openid-connect/token"
+BASE_URL = ""
+TOKEN_URL = ""
 CLIENT_WRITE = "trade-api-write"     # торговля и чтение
 CLIENT_READ = "trade-api-read"       # только чтение
 
-PORTFOLIO_URL = f"{BASE_URL}/trade-api-bff-portfolio/api/v1/portfolio"
-LIMITS_URL = f"{BASE_URL}/trade-api-bff-limit/api/v1/limits"
-MARKET_URL = f"{BASE_URL}/trade-api-market-data-connector/api/v1"
-INFO_URL = f"{BASE_URL}/trade-api-information-service/api/v1"
-ORDERS_URL = f"{BASE_URL}/trade-api-bff-operations/api/v1"
+PORTFOLIO_URL = ""
+LIMITS_URL = ""
+MARKET_URL = ""
+INFO_URL = ""
+ORDERS_URL = ""
+
+
+def bind_base(url: str) -> None:
+    """Переключить все адреса API на другой хост (демо-режим, локальный мок)."""
+    global BASE_URL, TOKEN_URL, PORTFOLIO_URL, LIMITS_URL, MARKET_URL, INFO_URL, ORDERS_URL
+    BASE_URL = url.rstrip("/")
+    TOKEN_URL = f"{BASE_URL}/trade-api-keycloak/realms/tradeapi/protocol/openid-connect/token"
+    PORTFOLIO_URL = f"{BASE_URL}/trade-api-bff-portfolio/api/v1/portfolio"
+    LIMITS_URL = f"{BASE_URL}/trade-api-bff-limit/api/v1/limits"
+    MARKET_URL = f"{BASE_URL}/trade-api-market-data-connector/api/v1"
+    INFO_URL = f"{BASE_URL}/trade-api-information-service/api/v1"
+    ORDERS_URL = f"{BASE_URL}/trade-api-bff-operations/api/v1"
 
 WS_URL = os.environ.get(
     "BIRZHEVOY_WS_URL",
     "wss://ws.broker.ru/trade-api-market-data-connector/api/v1/market-data/ws",
 )
 DISABLE_WS = os.environ.get("BIRZHEVOY_DISABLE_WS", "") not in ("", "0")
+
+
+bind_base(os.environ.get("BIRZHEVOY_API_BASE", "https://be.broker.ru"))
 
 # Ограничения BCS: 10 запросов в секунду на HTTP-API
 HTTP_RPS = 8.0

@@ -146,14 +146,22 @@ class DataWorker(QThread):
 
     def _connect(self) -> None:
         result = self.service.connect()
-        self.feed.update(connected=self.service.status.connected,
-                         stream="поток" if not config.DISABLE_WS else "опрос котировок (WS отключён)")
+        self.feed.update(connected=self.service.status.connected, stream=self._stream_text())
         if result.ok:
             self.connected.emit(result.text)
         else:
             self.error.emit(result.text)
-        self.service.set_stream("поток" if not config.DISABLE_WS else "опрос котировок")
+        self.service.set_stream(self._stream_text())
         self._load_instruments()
+
+    @staticmethod
+    def _stream_text() -> str:
+        """Что на самом деле происходит с данными.
+
+        Поток WebSocket в этой версии не поднят, поэтому обещать «поток» нельзя:
+        в шапке честно написано, что котировки идут опросом раз в 2 секунды.
+        """
+        return f"опрос котировок раз в {QUOTE_INTERVAL:g} с"
 
     def _load_instruments(self) -> None:
         tickers = [ticker for ticker, _ in self._watch]
@@ -176,8 +184,7 @@ class DataWorker(QThread):
             self._degrade(str(exc))
             return
         self.feed.update(quotes=quotes, quotes_version=0,
-                         stream="поток" if not config.DISABLE_WS else "опрос котировок",
-                         stream_degraded=False)
+                         stream=self._stream_text(), stream_degraded=False)
         prices = {ticker: quote.price for ticker, quote in quotes.items()}
         signals = self.service.check_exits(prices)
         if signals:

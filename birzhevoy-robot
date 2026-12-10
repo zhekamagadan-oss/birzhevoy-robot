@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Быстрый запуск: ./birzhevoy-robot
+# Быстрый запуск: ./birzhevoy-robot          — с реальным счётом
+#                 ./birzhevoy-robot --demo   — демо-режим на моке
 set -euo pipefail
 cd "$(dirname "$0")"
 exec ./run.sh "$@"

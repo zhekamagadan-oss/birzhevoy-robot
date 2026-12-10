@@ -23,7 +23,6 @@ except ImportError:              # pragma: no cover — Qt не установл
 
 from birzhevoy_robot.bcs import Quote
 from birzhevoy_robot.core import Direction, Trade, TradeStatus
-from birzhevoy_robot.service import TextResult
 from birzhevoy_robot.worker import Feed
 
 TICK_BUDGET_MS = 2.0
