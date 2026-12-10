@@ -9,8 +9,8 @@ import os
 from pathlib import Path
 
 APP_NAME = "Биржевой робот"
-APP_VERSION = "0.8.0-alpha"
-APP_VERSION_CODE = 8  # монотонный номер сборки для anti-rollback
+APP_VERSION = "0.8.2-alpha"
+APP_VERSION_CODE = 10  # монотонный номер сборки для anti-rollback
 BUILD_DATE = "2026-12-10"
 
 # Целевая среда

@@ -11,3 +11,4 @@ requests>=2.28
 cryptography>=41.0
 Pillow>=10.0
 qrcode>=7.0
+websocket-client>=1.6  # опционально: реальный WebSocket-поток БКС (bcs_market.BCSMarketFeed)

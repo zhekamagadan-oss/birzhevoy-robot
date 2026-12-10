@@ -1,9 +1,9 @@
 {
   "product": "birzhevoy-robot",
   "version": "0.8.1-alpha",
-  "version_code": 9,
+  "version_code": 11,
   "min_app_version_code": 1,
-  "created_at": "2026-12-10T10:14:37.914419+00:00",
+  "created_at": "2026-12-10T10:23:58.806361+00:00",
   "expires": null,
   "notes": "Автоматическая сборка релиза (подписано Ed25519).",
   "category": "UI",
@@ -34,8 +34,8 @@
     },
     {
       "path": ".pytest_cache/v/cache/lastfailed",
-      "size": 2,
-      "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+      "size": 61,
+      "sha256": "c27aef0d6c8f3ec323bf8647db29ff446bc44f1a79be902f511953bc2623941b",
       "op": "replace"
     },
     {
@@ -75,9 +75,15 @@
       "op": "replace"
     },
     {
+      "path": "birzhevoy_robot/bcs_market.py",
+      "size": 4645,
+      "sha256": "6817cd3848e17a0892c647fc2ff8f32b034c69b3ec61cb9e2bdbf3b6f88e6e55",
+      "op": "replace"
+    },
+    {
       "path": "birzhevoy_robot/config.py",
-      "size": 5687,
-      "sha256": "0fc0fe5214ab5332ef70fd955449d8bb749d94d0f44f2826cd8f5d930b76f4bb",
+      "size": 5688,
+      "sha256": "596506c6842dc6cfba2501e044733ca2fa1d0c623af1f7002ebcfb26bc4cd737",
       "op": "replace"
     },
     {
@@ -88,8 +94,8 @@
     },
     {
       "path": "birzhevoy_robot/github_update.py",
-      "size": 4564,
-      "sha256": "2fb76f7fa2c748959aa2265d55e2340e629ea9a2acdedcae8f33290d43aee7b8",
+      "size": 4578,
+      "sha256": "b5d829bea6b70a913ef464e487545f0a781e38c5f36cf20e463cb7344043e9e7",
       "op": "replace"
     },
     {
@@ -114,6 +120,12 @@
       "path": "birzhevoy_robot/market.py",
       "size": 3992,
       "sha256": "1600653bd6f48cb60114bc10e864a4b4bf7d5ca9156393e214046c04cc25a14f",
+      "op": "replace"
+    },
+    {
+      "path": "birzhevoy_robot/market_feed.py",
+      "size": 5149,
+      "sha256": "293e7158c1b8bbc9e60db28fde31308329fec94ce0ef9adf21fe81957b89eb2d",
       "op": "replace"
     },
     {
@@ -202,8 +214,8 @@
     },
     {
       "path": "birzhevoy_robot/ui/workplace.py",
-      "size": 16911,
-      "sha256": "e4eefbe5a980b397c45ce6c6e57d10ab28980a5b3ad6cdcebf94a035e60c58c1",
+      "size": 20571,
+      "sha256": "8e8c3616842b25e8bfeef44b8abbc98c2486c2f5347326383ede20a687a4b032",
       "op": "replace"
     },
     {
@@ -220,8 +232,8 @@
     },
     {
       "path": "requirements.txt",
-      "size": 1139,
-      "sha256": "e026ddc1882f901c08ff4c379cd73d24ea3992afc99b1b8b9abeb7c0cf1cc609",
+      "size": 1260,
+      "sha256": "ad2223e15a3d95511fc21ad9c791523bf017515812712d0518d258f4dff2e3ff",
       "op": "replace"
     },
     {
@@ -256,5 +268,5 @@
     }
   ],
   "package_url": "https://raw.githubusercontent.com/zhekamagadan-oss/birzhevoy-robot/main/releases/update.brupdate",
-  "signature": "0JeW0k5Mw8fPzYE1tOIiiaxuHFoYteZOySAnatCAEEGqAC4VRXca3vZU6Umfb05kDk3FNRWHAr+zMd3axKJjDQ=="
+  "signature": "bY4FSRGxv8nwOrSxRVc4nSLbaS2AGA1NU0Rk8mQVEvDcQrhKmb3GQbAKYTeyms0QLdIOHQGECjFrCQHz87HICw=="
 }
