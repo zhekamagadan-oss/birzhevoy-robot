@@ -20,7 +20,7 @@ import requests
 
 from . import config
 
-DEFAULT_REPO = "YOUR_GITHUB_USER/birzhevoy-robot"  # замените на свой репозиторий
+DEFAULT_REPO = "zhekamagadan-oss/birzhevoy-robot"  # репозиторий владельца (по умолчанию)
 BRANCH = "main"
 MANIFEST_PATH = "releases/manifest.json"
 PACKAGE_NAME = "update.brupdate"
