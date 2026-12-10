@@ -1,8 +1,11 @@
 [Desktop Entry]
-Name=Биржевой робот
-Comment=Нативное торговое рабочее место (БКС/MOEX), Python/Tkinter
-Exec=python3 /home/user/birzhevoy_robot/run.py
-Icon=utilities-terminal
-Terminal=false
 Type=Application
-Categories=Finance;Development;
+Name=Биржевой робот
+Name[en]=Birzhevoy Robot
+Comment=Торговля акциями MOEX через BCS Trade API
+Comment[en]=MOEX equities trading via BCS Trade API
+Exec=__INSTALL_DIR__/birzhevoy-robot
+Icon=__INSTALL_DIR__/assets/icon-256.png
+Terminal=false
+Categories=Office;Finance;
+StartupWMClass=birzhevoy-robot

@@ -1,13 +1,23 @@
 #!/usr/bin/env python3
-"""Launcher нативного приложения «Биржевой робот» (Kali Linux, Python/Tkinter).
+"""Запуск «Биржевого робота»:  python3 run.py  (или ./birzhevoy-robot)"""
 
-Запуск:
-    python3 run.py
-или:
-    cd birzhevoy_robot && python3 -m birzhevoy_robot.ui.app
-"""
+import sys
+from pathlib import Path
 
-from birzhevoy_robot.ui.app import main
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+try:
+    from birzhevoy_robot.app import main
+except ImportError as exc:
+    if "PyQt5" in str(exc):
+        print("Не установлен PyQt5.\n"
+              "Запустите установку из каталога проекта:\n"
+              "    ./install.sh\n"
+              "или вручную:\n"
+              "    python3 -m venv .venv && .venv/bin/pip install -r requirements.txt\n"
+              "    .venv/bin/python run.py", file=sys.stderr)
+        sys.exit(2)
+    raise
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

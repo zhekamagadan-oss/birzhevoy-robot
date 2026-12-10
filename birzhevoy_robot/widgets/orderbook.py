@@ -1,0 +1,116 @@
+"""Виджет стакана (order book): 20 уровней спроса и предложения + итоги."""
+
+from __future__ import annotations
+
+from typing import Optional
+
+from PyQt5.QtCore import Qt
+from PyQt5.QtGui import QColor, QPainter
+from PyQt5.QtWidgets import QTableWidget, QTableWidgetItem, QHeaderView, QAbstractItemView
+
+from ..bcs import OrderBook
+from ..theme import BUY, SELL, MUTED, mono_font
+
+BUY_BG = QColor(22, 199, 132, 26)
+SELL_BG = QColor(246, 70, 93, 26)
+
+
+class OrderBookWidget(QTableWidget):
+    """Стакан: нажатие на уровень подставляет цену в форму заявки."""
+
+    def __init__(self, parent=None):
+        super().__init__(0, 3, parent)
+        self.setHorizontalHeaderLabels(["Цена", "Кол-во", "Объём ₽"])
+        self.verticalHeader().setVisible(False)
+        self.setShowGrid(False)
+        self.setAlternatingRowColors(False)
+        self.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.setSelectionMode(QAbstractItemView.NoSelection)
+        self.setFocusPolicy(Qt.NoFocus)
+        self.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.verticalHeader().setDefaultSectionSize(19)
+        self.setFont(mono_font(9))
+        self.setMinimumHeight(240)
+        self._book: Optional[OrderBook] = None
+        self._spread_row = 0
+        self.price_clicked = None  # назначается снаружи: callable(price)
+
+    def mousePressEvent(self, event):  # noqa: N802
+        index = self.indexAt(event.pos())
+        if index.isValid() and self._book and self.price_clicked:
+            item = self.item(index.row(), 0)
+            if item is not None:
+                try:
+                    self.price_clicked(float(item.data(Qt.UserRole)))
+                except (TypeError, ValueError):
+                    pass
+        super().mousePressEvent(event)
+
+    def set_book(self, book: Optional[OrderBook]) -> None:
+        self._book = book
+        self._rebuild()
+
+    def _rebuild(self) -> None:
+        book = self._book
+        asks = list(reversed(book.asks))[:20] if book else []
+        bids = book.bids[:20] if book else []
+        rows = len(asks) + len(bids) + 1
+        self.setRowCount(rows)
+        max_qty = max([l.quantity for l in asks + bids] or [1]) or 1
+
+        row = 0
+        for level in asks:
+            self._fill_row(row, level.price, level.quantity, SELL, max_qty, Qt.AlignRight)
+            row += 1
+
+        spread = 0.0
+        if book and book.asks and book.bids:
+            spread = book.asks[0].price - book.bids[0].price
+        self._fill_spread(row, spread)
+        row += 1
+        for level in bids:
+            self._fill_row(row, level.price, level.quantity, BUY, max_qty, Qt.AlignRight)
+            row += 1
+
+    def _fill_row(self, row: int, price: float, quantity: float, color: str, max_qty: float,
+                  align) -> None:
+        price_item = QTableWidgetItem(_fmt(price))
+        price_item.setForeground(QColor(color))
+        price_item.setData(Qt.UserRole, price)
+        price_item.setTextAlignment(align)
+        qty_item = QTableWidgetItem(_fmt_qty(quantity))
+        qty_item.setTextAlignment(align)
+        vol_item = QTableWidgetItem(_fmt_money(price * quantity))
+        vol_item.setTextAlignment(align)
+        vol_item.setForeground(QColor(MUTED))
+        for col, item in enumerate((price_item, qty_item, vol_item)):
+            self.setItem(row, col, item)
+
+    def _fill_spread(self, row: int, spread: float) -> None:
+        text = f"спред {_fmt(spread)}" if spread else "—"
+        for col in range(3):
+            item = QTableWidgetItem(text if col == 0 else "")
+            item.setForeground(QColor(MUTED))
+            self.setItem(row, col, item)
+        try:
+            self.setSpan(row, 0, 1, 3)
+        except Exception:
+            pass
+
+
+def _fmt(value: float) -> str:
+    if value >= 1000:
+        return f"{value:,.2f}".replace(",", " ")
+    return f"{value:.3f}".rstrip("0").rstrip(".")
+
+
+def _fmt_qty(value: float) -> str:
+    return f"{value:,.0f}".replace(",", " ")
+
+
+def _fmt_money(value: float) -> str:
+    if value >= 1_000_000:
+        return f"{value / 1_000_000:.2f}M"
+    if value >= 1000:
+        return f"{value / 1000:.0f}K"
+    return f"{value:.0f}"

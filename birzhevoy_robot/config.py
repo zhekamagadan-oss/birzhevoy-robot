@@ -1,105 +1,101 @@
-"""Конфигурация приложения «Биржевой робот».
+"""Конфигурация приложения: пути, адреса BCS Trade API, параметры по умолчанию.
 
-Здесь собраны константы версии, путей и базовые настройки безопасности.
-Значения, помеченные как «проектные/не подтверждены», должны быть согласованы
-пользователем перед включением реальной торговли (см. ТЗ, раздел 9 и 10).
+Все адреса сверены с официальной документацией https://trade-api.bcs.ru/.
+Базовый хост API: https://be.broker.ru
 """
+
+from __future__ import annotations
 
 import os
 from pathlib import Path
 
 APP_NAME = "Биржевой робот"
-APP_VERSION = "0.8.2-alpha"
-APP_VERSION_CODE = 10  # монотонный номер сборки для anti-rollback
-BUILD_DATE = "2026-12-10"
+APP_VERSION = "1.0.0"
 
-# Целевая среда
-TARGET_OS = "Kali Linux (desktop)"
+# --- BCS Trade API (официальные адреса) -------------------------------------
+# BIRZHEVOY_API_BASE можно переопределить (например, для локального демо-сервера
+# tools/mock_api.py: BIRZHEVOY_API_BASE=http://127.0.0.1:8099).
+BCS_BASE_URL = os.environ.get("BIRZHEVOY_API_BASE", "https://be.broker.ru").rstrip("/")
 
-# Брокер / рынок
-BROKER_NAME = "БКС"
-MARKET_NAME = "Московская биржа (MOEX)"
-DEFAULT_BOARD = "TQBR"  # основной класс инструментов для прототипа
+# OAuth2: обмен refresh-токена на access-токен (живёт 24 часа)
+BCS_TOKEN_URL = (
+    f"{BCS_BASE_URL}/trade-api-keycloak/realms/tradeapi/protocol/openid-connect/token"
+)
+# client_id задаёт права: trade-api-read (только чтение) / trade-api-write (торговля)
+BCS_CLIENT_ID_WRITE = "trade-api-write"
+BCS_CLIENT_ID_READ = "trade-api-read"
 
-# Базовые URL БКС Trade API (проверить по актуальной документации перед интеграцией).
-# Источник: https://trade-api.bcs.ru/  (проверено описательно 10.12.2026)
-BCS_API_BASE = "https://trade-api.bcs.ru"
-BCS_TOKEN_URL = "https://trade-api.bcs.ru/api/v1/oauth/token"   # обмен refresh -> access (проверить)
-BCS_PORTFOLIO_URL = "https://trade-api.bcs.ru/api/v1/portfolio"  # чтение портфеля (проверить)
-BCS_AUTH_SCOPE_DEFAULT = "trade-api"  # read-only по умолчанию; write — отдельным подтверждением
+# Сервисы
+BCS_PORTFOLIO_URL = f"{BCS_BASE_URL}/trade-api-bff-portfolio/api/v1/portfolio"
+BCS_LIMITS_URL = f"{BCS_BASE_URL}/trade-api-bff-limit/api/v1/limits"
+BCS_MARKET_DATA_URL = f"{BCS_BASE_URL}/trade-api-market-data-connector/api/v1"
+BCS_INFORMATION_URL = f"{BCS_BASE_URL}/trade-api-information-service/api/v1"
+BCS_OPERATIONS_URL = f"{BCS_BASE_URL}/trade-api-bff-operations/api/v1"
 
-# Лимиты API БКС (значения опубликованной таблицы; повторно сверить перед кодированием):
-WS_MAX_CONNECTIONS = 20
-WS_MAX_MESSAGES_PER_SEC = 10
-WS_MAX_INSTRUMENTS = 100
-HTTP_MAX_REQUESTS_PER_SEC = 10
-HISTORY_MAX_BARS_PER_REQUEST = 1440
-TRADES_SEARCH_MIN_DATE = "2026-01-26"  # данные начиная с этой даты
-TRADES_SEARCH_MAX_RECORDS = 1000
+# WebSocket рыночных данных (котировки, стакан, лента сделок)
+BCS_WS_MARKET_DATA_URL = os.environ.get(
+    "BIRZHEVOY_WS_URL",
+    "wss://ws.broker.ru/trade-api-market-data-connector/api/v1/market-data/ws",
+)
+# Для демо/офлайна можно отключить WS и работать опросом по REST:
+DISABLE_WS = os.environ.get("BIRZHEVOY_DISABLE_WS", "") not in ("", "0")
 
-# Часовой пояс биржи
-EXCHANGE_TZ = "Europe/Moscow"  # UTC+3
-
-# Директории данных (runtime-хранилище внутри каталога проекта)
-BASE_DIR = Path(__file__).resolve().parent.parent  # .../birzhevoy_robot
-DATA_DIR = BASE_DIR / "data"
-DB_PATH = DATA_DIR / "robot.sqlite"
-LOG_DIR = DATA_DIR / "logs"
-STAGING_DIR = DATA_DIR / "staging"
-BACKUP_DIR = DATA_DIR / "backups"
-
-# Состояния автоматизации (ТЗ 2.3)
-AUTOMATION_STATES = ["Только сигналы", "Paper trading", "Реальный счёт"]
-
-# Типы стратегий (ТЗ 2.2 / 5)
-STRATEGY_TYPES = ["По стакану", "По каналу", "По уровням"]
-
-# Режимы мониторинга
-MONITORING_MODES = ["Приоритетный", "Фоновый", "Выключен"]
-
-# Состояния конвейера стратегий/исполнения (ТЗ, Приложение A)
-PIPELINE_STATES = [
-    "NO_SIGNAL",          # нет сигнала
-    "WAIT_CONFIRMATION",  # есть кандидат, ждём подтверждения
-    "BLOCK_DATA",         # блок: качество/свежесть данных
-    "BLOCK_SESSION",      # блок: фаза сессии/бумага
-    "BLOCK_LIQUIDITY",    # блок: спред/глубина/исполнимость
-    "BLOCK_RISK",         # блок: риск/капитал/лимиты
-    "BLOCK_BROKER_STATE", # блок: неизвестное состояние брокера/счёта
-    "READY_PAPER",        # готов к бумажному (не к live) действию
-]
-
-# Проектные (не подтверждённые) значения retention/quota для UI «Журнал работы»
-LOG_RETENTION_DAYS_OPTIONS = [7, 30, 90]
-LOG_QUOTA_GB_DEFAULT = 2.0
-
-# Доверенный публичный ключ обновлений (Ed25519).
-# Приватный ключ НЕ входит в репозиторий/приложение; он хранится отдельно у владельца
-# релизов (см. tools/build_release.py и birzhevoy_keys/ вне репозитория). Приватный ключ
-# из этого демо-набора — только для примера; для продакшена сгенерируйте свой и замените
-# публичный ключ ниже, а старый отзовите.
-UPDATE_TRUSTED_PUBLIC_KEY_PEM = """-----BEGIN PUBLIC KEY-----
-MCowBQYDK2VwAyEAGDbrIjPYV3aZ+UmLB51ei0JHE9R0EVEm4t/CEKBFhI0=
------END PUBLIC KEY-----
-"""
-
-# Индикатор «демо» для всех экранов, не подключённых к брокеру/бирже
-DEMO_BANNER = ("ДЕМО / НЕ ПОДКЛЮЧЕНО К БКС: данные не являются биржевыми. "
-               "Кнопки не открывают порты и не отправляют поручений.")
-
-# Состояния сервера Android-связи
-ANDROID_SERVER_STATES = ["выключен", "запускается", "работает", "ошибка"]
+# --- Локальные данные --------------------------------------------------------
+def _data_dir() -> Path:
+    """Каталог данных: $BIRZHEVOY_HOME, иначе ~/.local/share/birzhevoy-robot."""
+    env = os.environ.get("BIRZHEVOY_HOME")
+    if env:
+        return Path(env).expanduser()
+    return Path.home() / ".local" / "share" / "birzhevoy-robot"
 
 
-def ensure_dirs() -> None:
-    """Создать runtime-директории, если их нет."""
-    for d in (DATA_DIR, LOG_DIR, STAGING_DIR, BACKUP_DIR):
-        d.mkdir(parents=True, exist_ok=True)
+DATA_DIR = _data_dir()
+SETTINGS_FILE = DATA_DIR / "settings.json"
+DB_FILE = DATA_DIR / "birzhevoy.sqlite3"
 
+# --- Торговые настройки по умолчанию ----------------------------------------
+DEFAULT_CLASS_CODE = "TQBR"          # акции MOEX, основной режим
+DEFAULT_TICKER = "SBER"
+DEFAULT_TIMEFRAME = "M5"
+DEFAULT_LOTS = 1
+CONFIRM_ORDERS = True                 # переспрашивать перед реальной заявкой
+COMMISSION_RATE = 0.0004              # ~0.04% брокерская комиссия (ориентир для расчётов)
 
-# Тикеры-примеры для списка наблюдения (все ВЫКЛ по умолчанию, см. ТЗ 2.2)
+# Таймфреймы BCS -> минут в баре
+TIMEFRAMES = {
+    "M1": 1,
+    "M5": 5,
+    "M15": 15,
+    "M30": 30,
+    "H1": 60,
+    "H4": 240,
+    "D": 1440,
+    "W": 10080,
+    "MN": 43200,
+}
+DEFAULT_TIMEFRAME_MINUTES = 5
+
+# Список акций по умолчанию (популярные бумаги MOEX, режим TQBR).
+# Список можно менять в приложении: он сохраняется в settings.json.
 DEFAULT_WATCHLIST = [
-    "SBER", "GAZP", "LKOH", "MGNT", "TATN",
-    "ROSN", "VTBR", "SBERP", "CHMF", "NVTK",
-    "PLZL", "MOEX", "ALRS", "PHOR", "AFKS",
+    {"ticker": "SBER", "classCode": "TQBR", "name": "Сбербанк", "lotSize": 10},
+    {"ticker": "GAZP", "classCode": "TQBR", "name": "Газпром", "lotSize": 10},
+    {"ticker": "LKOH", "classCode": "TQBR", "name": "Лукойл", "lotSize": 1},
+    {"ticker": "GMKN", "classCode": "TQBR", "name": "ГМК Норникель", "lotSize": 1},
+    {"ticker": "ROSN", "classCode": "TQBR", "name": "Роснефть", "lotSize": 1},
+    {"ticker": "NVTK", "classCode": "TQBR", "name": "Новатэк", "lotSize": 1},
+    {"ticker": "TATN", "classCode": "TQBR", "name": "Татнефть", "lotSize": 1},
+    {"ticker": "MTSS", "classCode": "TQBR", "name": "МТС", "lotSize": 10},
+    {"ticker": "MGNT", "classCode": "TQBR", "name": "Магнит", "lotSize": 1},
+    {"ticker": "VTBR", "classCode": "TQBR", "name": "ВТБ", "lotSize": 1},
+    {"ticker": "ALRS", "classCode": "TQBR", "name": "Алроса", "lotSize": 10},
+    {"ticker": "SNGS", "classCode": "TQBR", "name": "Сургутнефтегаз ап", "lotSize": 10},
+    {"ticker": "PLZL", "classCode": "TQBR", "name": "Полюс", "lotSize": 1},
+    {"ticker": "YDEX", "classCode": "TQBR", "name": "Яндекс", "lotSize": 1},
+    {"ticker": "MOEX", "classCode": "TQBR", "name": "Московская биржа", "lotSize": 10},
+    {"ticker": "AFLT", "classCode": "TQBR", "name": "Аэрофлот", "lotSize": 10},
+    {"ticker": "FEES", "classCode": "TQBR", "name": "Россети", "lotSize": 1000},
+    {"ticker": "CHMF", "classCode": "TQBR", "name": "Северсталь", "lotSize": 1},
+    {"ticker": "NLMK", "classCode": "TQBR", "name": "НЛМК", "lotSize": 10},
+    {"ticker": "MAGN", "classCode": "TQBR", "name": "ММК", "lotSize": 1},
 ]
